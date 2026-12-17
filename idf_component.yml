@@ -1,0 +1,33 @@
+name: "smart_thermal"
+version: "0.1.0"
+description: "Predictive room heating controller for on/off radiator systems: weekly schedule, self-learning thermal model, optimal preheat start and early stop against radiator overshoot."
+url: "https://github.com/FMazz97/SmartThermal"
+repository: "https://github.com/FMazz97/SmartThermal.git"
+documentation: "https://github.com/FMazz97/SmartThermal#readme"
+issues: "https://github.com/FMazz97/SmartThermal/issues"
+
+examples:
+  - path: ./examples/simulated_room
+  - path: ./examples/schedule_text
+
+files:
+  exclude:
+    - "src/SmartThermal.h"
+    - "keywords.txt"
+    - "library.json"
+    - "library.properties"
+    - "examples/*/platformio.ini"
+    - "examples/SimulatedRoom/**"
+    - "examples/ScheduleText/**"
+    - "test/**"
+    - ".gitattributes"
+    - ".gitignore"
+    - ".githooks/**"
+    - ".github/**"
+    - "scripts/**"
+
+maintainers:
+  - "FMazz97"
+
+dependencies:
+  idf: ">=5.0"

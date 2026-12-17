@@ -1,0 +1,92 @@
+{
+  "name": "smart_thermal",
+  "version": "0.1.0",
+  "description": "Predictive room heating controller for on/off radiator systems: weekly schedule, self-learning thermal model, optimal preheat start and early stop against radiator overshoot. Arduino and ESP-IDF.",
+  "keywords": [
+    "thermostat",
+    "heating",
+    "radiator",
+    "chronothermostat",
+    "schedule",
+    "predictive",
+    "preheat",
+    "thermal-model",
+    "smart-home",
+    "boiler"
+  ],
+  "homepage": "https://github.com/FMazz97/SmartThermal",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FMazz97/SmartThermal.git"
+  },
+  "authors": [
+    {
+      "name": "FMazz97",
+      "url": "https://github.com/FMazz97",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": [
+    "arduino",
+    "espidf"
+  ],
+  "platforms": "*",
+  "examples": [
+    {
+      "name": "Arduino_SimulatedRoom",
+      "base": "examples/SimulatedRoom",
+      "files": [
+        "SimulatedRoom.ino",
+        "platformio.ini"
+      ]
+    },
+    {
+      "name": "Arduino_ScheduleText",
+      "base": "examples/ScheduleText",
+      "files": [
+        "ScheduleText.ino",
+        "platformio.ini"
+      ]
+    },
+    {
+      "name": "ESP-IDF_simulated_room",
+      "base": "examples/simulated_room",
+      "files": [
+        "main/main.cpp",
+        "main/CMakeLists.txt",
+        "CMakeLists.txt",
+        "platformio.ini"
+      ]
+    },
+    {
+      "name": "ESP-IDF_schedule_text",
+      "base": "examples/schedule_text",
+      "files": [
+        "main/main.cpp",
+        "main/CMakeLists.txt",
+        "CMakeLists.txt",
+        "platformio.ini"
+      ]
+    }
+  ],
+  "export": {
+    "exclude": [
+      "keywords.txt",
+      "idf_component.yml",
+      "library.properties",
+      "examples/*/main/idf_component.yml",
+      "test",
+      ".gitattributes",
+      ".gitignore",
+      ".githooks",
+      ".github",
+      "scripts"
+    ]
+  },
+  "build": {
+    "flags": [
+      "-I src/core"
+    ]
+  }
+}

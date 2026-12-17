@@ -1,0 +1,933 @@
+/**
+ * @file smart_thermal_room.cpp
+ * @brief Room controller: update cycle, setpoint timeline, decisions, API.
+ *
+ * Copyright (c) 2026 FMazz97 - MIT License
+ */
+#include "smart_thermal_room.h"
+#include "smart_thermal_util.h"
+
+#include <string.h>
+
+static const uint32_t ST_MAX_GAP_S = 900UL;      /* larger steps are discontinuities */
+static const uint32_t ST_PRED_REFRESH_S = 300UL; /* cached predictions refresh period */
+static const uint16_t ST_COAST_HORIZON = 240U;   /* look-ahead for the end-of-period stop */
+static const uint16_t ST_SAFETY_HORIZON = 1440U; /* preheat safety cap, 24 h */
+
+smart_thermal_room::smart_thermal_room() {
+    begin(NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Configuration and reset                                                    */
+/* ------------------------------------------------------------------------- */
+
+void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
+    SMART_THERMAL_Config c;
+    if (cfg != NULL) {
+        c = *cfg;
+    } else {
+        smart_thermal_default_config(&c);
+    }
+    set_config(c);
+    reset_learning();
+
+    _kf_ok = false;
+    _xt = NAN;
+    _xh = 0.0f;
+    _xq = 0.0f;
+    _q_slow = 0.0f;
+    _c00 = _c01 = _c02 = _c11 = _c12 = _c22 = 0.0f;
+
+    _have_mono = false;
+    _last_mono = 0;
+    _local_ok = false;
+    _dow = 0;
+    _mod = 0;
+    _disc = true;
+
+    _t_ext = NAN;
+    _ext_seen = false;
+    _ext_age_s = 0;
+    _tev_age_s = 0;
+    _room_bad_s = 0;
+    _t_flow_live = NAN;
+    _power_w = NAN;
+
+    _out = 0;
+    _cmd = 0;
+    _cmd_on_s = 0;
+    _cmd_off_s = 0;
+    _out_s = 0;
+    _state = SMART_THERMAL_STATE_IDLE;
+    _mode = SMART_THERMAL_MODE_NO_SCHEDULE;
+    _setpoint = NAN;
+    _last_sched_sp = NAN;
+    _af_latched = false;
+
+    _ovr_type = SMART_THERMAL_OVERRIDE_NONE;
+    _ovr_temp = NAN;
+    _ovr_rem_s = 0;
+    _ovr_pending = false;
+    _ovr_away_mod = 0;
+    _vac_on = false;
+    _vac_end = 0;
+    _vac_temp = NAN;
+    _force_rem_s = 0;
+    _fault_s = 0;
+
+    _pre_latched = false;
+    _pre_target = NAN;
+    _pre_rem_s = 0;
+    _pre_in_min = -1;
+    _arrival = NAN;
+    _peak = NAN;
+    _pred_age_s = ST_PRED_REFRESH_S;
+
+    memset(_ring_m, 0, sizeof(_ring_m));
+    memset(_ring_t, 0, sizeof(_ring_t));
+    _ring_n = 0;
+    _ring_head = 0;
+
+    _win_on = false;
+    _win_s = _win_cond_s = _win_rec_s = _win_block_s = 0;
+    _anom_on = false;
+    _anom_cond_s = _anom_quiet_s = _hold_s = 0;
+    _anom_int = 0.0f;
+}
+
+void smart_thermal_room::set_config(const SMART_THERMAL_Config& cfg) {
+    _cfg = cfg;
+    if (_cfg.max_preheat_min > ST_SAFETY_HORIZON) _cfg.max_preheat_min = ST_SAFETY_HORIZON;
+    if (_cfg.arrival_margin_c < 0.0f) _cfg.arrival_margin_c = 0.0f;
+    if (_cfg.hyst_low_c < 0.0f) _cfg.hyst_low_c = 0.0f;
+    if (_cfg.hyst_high_c < 0.0f) _cfg.hyst_high_c = 0.0f;
+    if (_cfg.end_margin_c < 0.0f) _cfg.end_margin_c = 0.0f;
+    if (_cfg.short_tol_c < 0.0f) _cfg.short_tol_c = 0.0f;
+    if (_cfg.window_timeout_min < 5U) _cfg.window_timeout_min = 5U;
+    if (_cfg.window_slope_c_h < 0.5f) _cfg.window_slope_c_h = 0.5f;
+    if (_cfg.anomaly_hold_max_min < _cfg.anomaly_hold_min_min) {
+        _cfg.anomaly_hold_max_min = _cfg.anomaly_hold_min_min;
+    }
+    if (_cfg.conf_min > 100U) _cfg.conf_min = 100U;
+    if (_cfg.fault_period_min == 0U) _cfg.fault_period_min = 1U;
+    if (_cfg.fault_on_min > _cfg.fault_period_min) _cfg.fault_on_min = _cfg.fault_period_min;
+    if (!smart_thermal_is_valid(_cfg.gain_profile_weight)) _cfg.gain_profile_weight = 0.0f;
+    _cfg.gain_profile_weight = smart_thermal_clampf(_cfg.gain_profile_weight, 0.0f, 1.0f);
+    _cfg.workday_mask = static_cast<uint8_t>(_cfg.workday_mask & SMART_THERMAL_ALL_DAYS);
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::get_config(SMART_THERMAL_Config* cfg) const {
+    if (cfg != NULL) *cfg = _cfg;
+}
+
+void smart_thermal_room::reset_learning() {
+    float tau_h = smart_thermal_clampf(_cfg.init_house_tau_h, 3.0f, 200.0f);
+    _k = 1.0f / tau_h;
+    _p = smart_thermal_clampf(_cfg.init_power_c_h, 0.3f, 10.0f);
+    _tau = smart_thermal_clampf(_cfg.init_tau_rad_min, 3.0f, 120.0f);
+    _l_mean = smart_thermal_clampf(_cfg.init_delay_min, 0.0f, 30.0f);
+    _l_dev = 2.0f;
+    _tev = NAN;
+    _w_k = _w_p = _w_tau = _w_l = _w_tev = 0.0f;
+    memset(_profile, 0, sizeof(_profile));
+    seg_reset();
+    _tau_on = false;
+    _tau_t0 = _tau_h0 = _tau_phi0 = _tau_int = _tau_dev = _tau_qdev = 0.0f;
+    _tau_s = 0;
+    _l_on = false;
+    _l_ts = _l_hs = _l_h0 = 0.0f;
+    _l_s = 0;
+    _l_hits = 0;
+    _prof_acc = 0.0f;
+    _prof_n = 0;
+    _prof_hour = 0xFFU;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Update cycle                                                               */
+/* ------------------------------------------------------------------------- */
+
+uint8_t smart_thermal_room::update(const SMART_THERMAL_Time& time, float t_room, float t_ext) {
+    return update(smart_thermal_make_inputs(time, t_room, t_ext));
+}
+
+uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in) {
+    /* ---- time ---- */
+    bool mono_ok = (in.time.flags & SMART_THERMAL_TIME_MONO_OK) != 0U;
+    uint32_t dt = 60UL;
+    _disc = false;
+    if (mono_ok) {
+        if (_have_mono) {
+            int32_t d = static_cast<int32_t>(in.time.mono_s - _last_mono);
+            if (d < 0 || static_cast<uint32_t>(d) > ST_MAX_GAP_S) {
+                _disc = true;  // NTP first sync, reset, DST applied to mono_s...
+            } else {
+                dt = static_cast<uint32_t>(d);
+            }
+        } else {
+            _disc = true;
+            dt = 0;
+        }
+        _have_mono = true;
+        _last_mono = in.time.mono_s;
+    } else {
+        _disc = true;  // nominal minute for the timers, no physics
+    }
+    _local_ok = (in.time.flags & SMART_THERMAL_TIME_LOCAL_OK) != 0U && in.time.dow <= 6U &&
+                in.time.minute_of_day < SMART_THERMAL_MINUTES_PER_DAY;
+    if (_local_ok) {
+        _dow = in.time.dow;
+        _mod = in.time.minute_of_day;
+    }
+    advance_timers(dt);
+    resolve_override();
+    if (_vac_on && _have_mono && static_cast<int32_t>(_vac_end - _last_mono) <= 0) _vac_on = false;
+
+    /* ---- inputs ---- */
+    _t_flow_live = (smart_thermal_is_valid(in.t_flow) && in.t_flow > 20.0f && in.t_flow < 95.0f)
+                       ? in.t_flow
+                       : static_cast<float>(NAN);
+    _power_w = smart_thermal_is_valid(in.heat_power_w) ? in.heat_power_w : static_cast<float>(NAN);
+    if (smart_thermal_is_valid(in.t_ext) && in.t_ext > -50.0f && in.t_ext < 60.0f) {
+        if (!ext_fresh()) {
+            _t_ext = in.t_ext;
+        } else {
+            float fdt = static_cast<float>(dt);
+            _t_ext += (in.t_ext - _t_ext) * (fdt / (fdt + 300.0f));
+        }
+        _ext_seen = true;
+        _ext_age_s = 0;
+    } else {
+        _ext_age_s += dt;
+    }
+
+    /* ---- heating state during the last interval ---- */
+    uint8_t cmd = _out;
+    if (in.heat_actual == 0 || in.heat_actual == 1) {
+        cmd = static_cast<uint8_t>(in.heat_actual);
+    } else if (smart_thermal_is_valid(_power_w)) {
+        cmd = (_power_w > _cfg.heat_power_on_w) ? 1U : 0U;
+    }
+    if (cmd != _cmd) {
+        if (_kf_ok) events_on_command_change(cmd);
+        _cmd = cmd;
+        _cmd_on_s = 0;
+        _cmd_off_s = 0;
+    }
+    if (_cmd != 0U) {
+        _cmd_on_s += dt;
+    } else {
+        _cmd_off_s += dt;
+    }
+
+    /* ---- room temperature ---- */
+    bool room_ok = smart_thermal_is_valid(in.t_room) && in.t_room > -30.0f && in.t_room < 60.0f;
+    if (!room_ok) {
+        _room_bad_s += dt;
+        if (_room_bad_s < static_cast<uint32_t>(_cfg.room_fault_min) * 60UL) return _out;
+        abort_learning();
+        _ring_n = 0;
+        _mode = SMART_THERMAL_MODE_FAULT;
+        _state = SMART_THERMAL_STATE_FAULT;
+        _fault_s += dt;
+        uint8_t out = 0;
+        if (_force_rem_s > 0UL) {
+            out = 1;
+            _state = SMART_THERMAL_STATE_FORCED;
+        } else if (_cfg.fault_mode == SMART_THERMAL_FAULT_DUTY) {
+            uint32_t phase = (_fault_s / 60UL) % static_cast<uint32_t>(_cfg.fault_period_min);
+            out = (phase < static_cast<uint32_t>(_cfg.fault_on_min)) ? 1U : 0U;
+        }
+        if (out != _out) {
+            _out = out;
+            _out_s = 0;
+        } else {
+            _out_s += dt;
+        }
+        return _out;
+    }
+    _room_bad_s = 0;
+    _fault_s = 0;
+    float t = in.t_room;
+
+    /* ---- observer ---- */
+    if (!_kf_ok) {
+        kf_init(t);
+    } else if (_disc || dt == 0UL) {
+        _xt = t;
+        _ring_n = 0;
+        abort_learning();
+    } else {
+        float u = 0.0f;
+        if (_cmd != 0U) {
+            float on_end = static_cast<float>(_cmd_on_s);
+            float on_start = on_end - static_cast<float>(dt);
+            float l_s = _l_mean * 60.0f;
+            float act = on_end - ((on_start > l_s) ? on_start : l_s);
+            u = smart_thermal_clampf(act / static_cast<float>(dt), 0.0f, 1.0f);
+        }
+        kf_step(static_cast<float>(dt), u, t);
+    }
+    if (mono_ok) ring_push(_last_mono, t);
+
+    /* ---- mode ---- */
+    if (!_local_ok) {
+        _mode = SMART_THERMAL_MODE_NO_SCHEDULE;
+    } else if (conf_total() * 100.0f < static_cast<float>(_cfg.conf_min)) {
+        _mode = SMART_THERMAL_MODE_BASIC;
+    } else {
+        _mode = static_cast<uint8_t>(ext_fresh() ? SMART_THERMAL_MODE_FULL : SMART_THERMAL_MODE_INDOOR_ONLY);
+    }
+
+    /* ---- detection and learning ---- */
+    if (!_disc && dt > 0UL) {
+        detect(static_cast<float>(dt), t);
+        learn(static_cast<float>(dt), t);
+    }
+
+    /* ---- decision ---- */
+    uint8_t out = decide(t);
+    bool hard = _state == SMART_THERMAL_STATE_FORCED || _state == SMART_THERMAL_STATE_ANTIFREEZE ||
+                _state == SMART_THERMAL_STATE_WINDOW;
+    if (out != _out && !hard) {
+        uint16_t min_s = (_out != 0U) ? _cfg.min_on_s : _cfg.min_off_s;
+        if (min_s > 0U && _out_s < static_cast<uint32_t>(min_s)) out = _out;
+    }
+    if (out != _out) {
+        _out = out;
+        _out_s = 0;
+        _pred_age_s = ST_PRED_REFRESH_S;
+    } else {
+        _out_s += dt;
+    }
+    if (_pred_age_s >= ST_PRED_REFRESH_S) {
+        refresh_predictions(_setpoint);
+        _pred_age_s = 0;
+    }
+    return _out;
+}
+
+void smart_thermal_room::advance_timers(uint32_t dt) {
+    if (_force_rem_s > 0UL) _force_rem_s = (_force_rem_s > dt) ? _force_rem_s - dt : 0UL;
+    if (_hold_s > 0UL) _hold_s = (_hold_s > dt) ? _hold_s - dt : 0UL;
+    if (_win_block_s > 0UL) _win_block_s = (_win_block_s > dt) ? _win_block_s - dt : 0UL;
+    if (_pre_rem_s > 0UL) _pre_rem_s = (_pre_rem_s > dt) ? _pre_rem_s - dt : 0UL;
+    _pred_age_s += dt;
+    _tev_age_s += dt;
+    if ((_ovr_type == SMART_THERMAL_OVERRIDE_FOR || _ovr_type == SMART_THERMAL_OVERRIDE_UNTIL_NEXT ||
+         _ovr_type == SMART_THERMAL_OVERRIDE_AWAY) &&
+        !_ovr_pending) {
+        if (_ovr_rem_s > dt) {
+            _ovr_rem_s -= dt;
+        } else {
+            clear_override();
+        }
+    }
+}
+
+void smart_thermal_room::resolve_override() {
+    if (!_ovr_pending || !_local_ok) return;
+    if (_ovr_type == SMART_THERMAL_OVERRIDE_UNTIL_NEXT) {
+        uint16_t mow = static_cast<uint16_t>(_dow * SMART_THERMAL_MINUTES_PER_DAY + _mod);
+        uint16_t d = 0;
+        if (_sched.get_next_point(mow, &d)) {
+            _ovr_rem_s = static_cast<uint32_t>(d) * 60UL;
+        } else {
+            _ovr_type = SMART_THERMAL_OVERRIDE_MANUAL;  // empty program: nothing to wait for
+        }
+    } else if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY) {
+        uint16_t d = static_cast<uint16_t>((_ovr_away_mod + SMART_THERMAL_MINUTES_PER_DAY - _mod) %
+                                           SMART_THERMAL_MINUTES_PER_DAY);
+        if (d == 0U) d = SMART_THERMAL_MINUTES_PER_DAY;
+        _ovr_rem_s = static_cast<uint32_t>(d) * 60UL;
+    }
+    _ovr_pending = false;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Setpoint timeline: vacation > override > program, floored at antifreeze    */
+/* ------------------------------------------------------------------------- */
+
+uint16_t smart_thermal_room::horizon_min() const {
+    return (_cfg.max_preheat_min == 0U) ? ST_SAFETY_HORIZON : _cfg.max_preheat_min;
+}
+
+float smart_thermal_room::base_setpoint_at(uint16_t off_min, uint8_t* level_out) const {
+    uint32_t off_s = static_cast<uint32_t>(off_min) * 60UL;
+    if (level_out != NULL) *level_out = SMART_THERMAL_LEVEL_OFF;
+    if (_vac_on) {
+        int32_t rem = static_cast<int32_t>(_vac_end - _last_mono);
+        if (rem > 0 && off_s < static_cast<uint32_t>(rem)) return _vac_temp;
+    }
+    if (_ovr_type != SMART_THERMAL_OVERRIDE_NONE) {
+        bool active = _ovr_type == SMART_THERMAL_OVERRIDE_MANUAL || _ovr_pending || off_s < _ovr_rem_s;
+        if (active) return _ovr_temp;
+    }
+    if (_local_ok) {
+        uint32_t mow = (static_cast<uint32_t>(_dow) * SMART_THERMAL_MINUTES_PER_DAY + _mod + off_min) %
+                       SMART_THERMAL_MINUTES_PER_WEEK;
+        uint8_t lvl = _sched.get_level_at(static_cast<uint16_t>(mow));
+        if (level_out != NULL) *level_out = lvl;
+        return _sched.get_level_temp(lvl);
+    }
+    return smart_thermal_is_valid(_last_sched_sp) ? _last_sched_sp : _cfg.fallback_setpoint_c;
+}
+
+float smart_thermal_room::setpoint_at(uint16_t off_min) const {
+    float s = base_setpoint_at(off_min, NULL);
+    if (!smart_thermal_is_valid(s) || s < _cfg.antifreeze_c) s = _cfg.antifreeze_c;
+    return s;
+}
+
+bool smart_thermal_room::next_change(uint16_t from_off, uint16_t horizon, uint16_t* at_off) const {
+    uint32_t best = 0xFFFFFFFFUL;
+    if (_local_ok) {
+        uint32_t mow = (static_cast<uint32_t>(_dow) * SMART_THERMAL_MINUTES_PER_DAY + _mod + from_off) %
+                       SMART_THERMAL_MINUTES_PER_WEEK;
+        uint16_t d = 0;
+        if (_sched.get_next_point(static_cast<uint16_t>(mow), &d)) {
+            best = static_cast<uint32_t>(from_off) + d;
+        }
+    }
+    if (_vac_on) {
+        int32_t rem = static_cast<int32_t>(_vac_end - _last_mono);
+        if (rem > 0) {
+            uint32_t m = (static_cast<uint32_t>(rem) + 59UL) / 60UL;
+            if (m > from_off && m < best) best = m;
+        }
+    }
+    if ((_ovr_type == SMART_THERMAL_OVERRIDE_FOR || _ovr_type == SMART_THERMAL_OVERRIDE_UNTIL_NEXT ||
+         _ovr_type == SMART_THERMAL_OVERRIDE_AWAY) &&
+        !_ovr_pending) {
+        uint32_t m = (_ovr_rem_s + 59UL) / 60UL;
+        if (m > from_off && m < best) best = m;
+    }
+    if (best > horizon) return false;
+    *at_off = static_cast<uint16_t>(best);
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Decision                                                                   */
+/* ------------------------------------------------------------------------- */
+
+bool smart_thermal_room::check_preheat(float t, float s_now, float* target, uint16_t* at_off) {
+    uint16_t h = horizon_min();
+    uint16_t off = 0;
+    for (uint8_t i = 0; i < 8U; i++) {
+        uint16_t c = 0;
+        if (!next_change(off, h, &c)) break;
+        float tgt = setpoint_at(c) - _cfg.arrival_margin_c;
+        if (tgt > s_now - _cfg.hyst_low_c + 0.01f && tgt > t) {
+            sim_result r;
+            simulate(0, c, tgt, false, &r);
+            if (r.reach_min < 0) {  // starting now is already just in time (or late)
+                *target = tgt;
+                *at_off = c;
+                return true;
+            }
+        }
+        off = c;
+    }
+    return false;
+}
+
+uint8_t smart_thermal_room::decide(float t) {
+    float s_now = setpoint_at(0);
+    _setpoint = s_now;
+    if (_local_ok) _last_sched_sp = s_now;
+
+    // 0. forced ON
+    if (_force_rem_s > 0UL) {
+        if (_cfg.force_max_c > 0.0f && t >= _cfg.force_max_c) {
+            _force_rem_s = 0;
+        } else {
+            _state = SMART_THERMAL_STATE_FORCED;
+            return 1;
+        }
+    }
+    // 2. antifreeze (1 = room fault is handled before)
+    if (t < _cfg.antifreeze_c) {
+        _af_latched = true;
+    } else if (t >= _cfg.antifreeze_c + 0.5f) {
+        _af_latched = false;
+    }
+    if (_af_latched) {
+        _state = SMART_THERMAL_STATE_ANTIFREEZE;
+        return 1;
+    }
+    // 3. open window
+    if (_win_on) {
+        _pre_latched = false;
+        _state = SMART_THERMAL_STATE_WINDOW;
+        return 0;
+    }
+
+    bool basic = (_mode == SMART_THERMAL_MODE_BASIC);
+    bool timeline = _local_ok;
+    float lo = s_now - _cfg.hyst_low_c;
+    float hi = s_now + _cfg.hyst_high_c;
+
+    // 4. preheat
+    bool pre = false;
+    if (timeline) {
+        if (_pre_latched && (t >= _pre_target || _pre_rem_s == 0UL)) _pre_latched = false;
+        float tgt = NAN;
+        uint16_t at = 0;
+        if (basic) {
+            uint16_t off = 0;
+            for (uint8_t i = 0; i < 8U; i++) {
+                uint16_t c = 0;
+                if (!next_change(off, _cfg.basic_preheat_min, &c)) break;
+                float g = setpoint_at(c) - _cfg.arrival_margin_c;
+                if (g > lo + 0.01f && t < g) {
+                    pre = true;
+                    tgt = g;
+                    at = c;
+                    break;
+                }
+                off = c;
+            }
+        } else {
+            pre = check_preheat(t, s_now, &tgt, &at);
+        }
+        if (pre && !_pre_latched) {
+            _pre_latched = true;
+            _pre_target = tgt;
+            _pre_rem_s = static_cast<uint32_t>(at) * 60UL;
+        }
+        pre = pre || _pre_latched;
+    }
+
+    // 5. regulation on the current setpoint
+    bool reg;
+    sim_result r;
+    uint16_t peak_h = static_cast<uint16_t>(smart_thermal_clampf(3.0f * _tau + delay_pred_min(), 60.0f, 360.0f));
+    if (_out != 0U) {
+        simulate(0xFFFFU, peak_h, NAN, true, &r);
+        bool off_cond = basic ? (t >= hi || r.peak >= hi + 0.2f) : (r.peak >= hi);
+        reg = !off_cond;
+    } else {
+        if (basic) {
+            reg = (t <= lo);
+        } else {
+            uint16_t lh = static_cast<uint16_t>(delay_pred_min() + 1.5f);
+            simulate(0xFFFFU, lh, NAN, false, &r);
+            reg = (r.t_end <= lo);
+        }
+    }
+
+    // 6. vetoes on regulation before a downward change
+    bool coast = false;
+    if (reg && !basic && timeline) {
+        uint16_t c = 0;
+        if (next_change(0, ST_COAST_HORIZON, &c)) {
+            float s_next = setpoint_at(c);
+            if (s_next < s_now - 0.05f) {
+                if (_cfg.end_coast_enable != 0U) {
+                    simulate(0xFFFFU, c, NAN, false, &r);
+                    if (r.t_end >= s_now - _cfg.end_margin_c) {
+                        reg = false;
+                        coast = true;
+                    }
+                }
+                if (reg && _out == 0U) {
+                    float guard = (_cfg.short_guard_min > 0U) ? static_cast<float>(_cfg.short_guard_min)
+                                                              : delay_pred_min() + _tau;
+                    if (static_cast<float>(c) <= guard && t >= s_now - _cfg.short_tol_c &&
+                        t >= s_next - _cfg.hyst_low_c) {
+                        reg = false;
+                        coast = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (pre || reg) {
+        _state = static_cast<uint8_t>(pre ? SMART_THERMAL_STATE_PREHEAT : SMART_THERMAL_STATE_HEATING);
+        return 1;
+    }
+    _state = static_cast<uint8_t>((coast || _xh > 0.1f) ? SMART_THERMAL_STATE_COASTING
+                                                         : SMART_THERMAL_STATE_IDLE);
+    return 0;
+}
+
+void smart_thermal_room::refresh_predictions(float s_now) {
+    if (!_kf_ok) return;
+    sim_result r;
+    uint16_t peak_h = static_cast<uint16_t>(smart_thermal_clampf(3.0f * _tau + delay_pred_min(), 60.0f, 360.0f));
+    simulate(0xFFFFU, peak_h, NAN, true, &r);
+    _peak = r.peak;
+
+    _pre_in_min = -1;
+    _arrival = NAN;
+    if (!_local_ok || !smart_thermal_is_valid(s_now)) return;
+
+    // first upward change in the horizon
+    uint16_t h = horizon_min();
+    uint16_t off = 0;
+    uint16_t c = 0;
+    float tgt = NAN;
+    bool found = false;
+    for (uint8_t i = 0; i < 8U; i++) {
+        if (!next_change(off, h, &c)) break;
+        float g = setpoint_at(c) - _cfg.arrival_margin_c;
+        if (g > s_now - _cfg.hyst_low_c + 0.01f) {
+            tgt = g;
+            found = true;
+            break;
+        }
+        off = c;
+    }
+    if (!found) return;
+
+    if (_mode == SMART_THERMAL_MODE_BASIC) {
+        if (_xt < tgt) {
+            _pre_in_min = static_cast<int16_t>((c > _cfg.basic_preheat_min) ? c - _cfg.basic_preheat_min : 0);
+        }
+        return;
+    }
+    if (_state == SMART_THERMAL_STATE_PREHEAT) {
+        simulate(0, c, NAN, false, &r);
+        _pre_in_min = 0;
+        _arrival = r.t_end;
+        return;
+    }
+    simulate(0, c, tgt, false, &r);
+    if (r.reach_min < 0) {  // already late: should start now
+        simulate(0, c, NAN, false, &r);
+        _pre_in_min = 0;
+        _arrival = r.t_end;
+        return;
+    }
+    simulate(c, c, tgt, false, &r);  // heating starting at the change time == no preheat
+    if (r.reach_min >= 0) {
+        _arrival = r.t_end;
+        return;  // no preheat needed
+    }
+    // latest start that still reaches the target: binary search
+    uint16_t lo = 0;
+    uint16_t hi = c;
+    while (static_cast<uint16_t>(hi - lo) > 2U) {
+        uint16_t mid = static_cast<uint16_t>(lo + (hi - lo) / 2U);
+        simulate(mid, c, tgt, false, &r);
+        if (r.reach_min >= 0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    simulate(lo, c, NAN, false, &r);
+    _pre_in_min = static_cast<int16_t>(lo);
+    _arrival = r.t_end;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Program forwarding                                                         */
+/* ------------------------------------------------------------------------- */
+
+int8_t smart_thermal_room::add_level(const char* name, float temp_c) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return _sched.add_level(name, temp_c);
+}
+bool smart_thermal_room::set_level(uint8_t idx, const char* name, float temp_c) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return _sched.set_level(idx, name, temp_c);
+}
+bool smart_thermal_room::get_level(uint8_t idx, char* name_out, float* temp_out) const {
+    return _sched.get_level(idx, name_out, temp_out);
+}
+uint8_t smart_thermal_room::get_level_count() const { return _sched.get_level_count(); }
+int8_t smart_thermal_room::find_level(const char* name) const { return _sched.find_level(name); }
+bool smart_thermal_room::set_day(uint8_t dow, const SMART_THERMAL_Switch* pts, uint8_t n) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return _sched.set_day(dow, pts, n);
+}
+uint8_t smart_thermal_room::get_day(uint8_t dow, SMART_THERMAL_Switch* pts_out, uint8_t max) const {
+    return _sched.get_day(dow, pts_out, max);
+}
+bool smart_thermal_room::copy_day(uint8_t from_dow, uint8_t to_mask) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return _sched.copy_day(from_dow, to_mask);
+}
+bool smart_thermal_room::clear_day(uint8_t dow) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return _sched.clear_day(dow);
+}
+SMART_THERMAL_Err smart_thermal_room::set_program(const SMART_THERMAL_Program* p) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
+    return _sched.set_program(p);
+}
+void smart_thermal_room::get_program(SMART_THERMAL_Program* p) const { _sched.get_program(p); }
+
+float smart_thermal_room::get_setpoint_at(uint8_t dow, uint16_t minute) const {
+    if (dow > 6U || minute >= SMART_THERMAL_MINUTES_PER_DAY) return NAN;
+    uint8_t lvl = _sched.get_level_at(static_cast<uint16_t>(dow * SMART_THERMAL_MINUTES_PER_DAY + minute));
+    float t = _sched.get_level_temp(lvl);
+    return (smart_thermal_is_valid(t) && t > _cfg.antifreeze_c) ? t : _cfg.antifreeze_c;
+}
+
+#ifndef SMART_THERMAL_NO_TEXT
+SMART_THERMAL_Err smart_thermal_room::parse_line(const char* line, uint8_t* err_pos) {
+    _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
+    return _sched.parse_line(line, err_pos);
+}
+void smart_thermal_room::print_program(SMART_THERMAL_WriteFn write) const {
+    _sched.print_program(write);
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Overrides, vacation, force                                                 */
+/* ------------------------------------------------------------------------- */
+
+static float st_override_temp(float temp_c) {
+    if (!smart_thermal_is_valid(temp_c)) return NAN;  // antifreeze only
+    return smart_thermal_clampf(temp_c, SMART_THERMAL_TEMP_MIN_C, SMART_THERMAL_TEMP_MAX_C);
+}
+
+void smart_thermal_room::set_override_until_next(float temp_c) {
+    _ovr_type = SMART_THERMAL_OVERRIDE_UNTIL_NEXT;
+    _ovr_temp = st_override_temp(temp_c);
+    _ovr_rem_s = 0;
+    _ovr_pending = true;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+    resolve_override();
+}
+
+void smart_thermal_room::set_override_for(float temp_c, uint16_t minutes) {
+    if (minutes == 0U) {
+        clear_override();
+        return;
+    }
+    _ovr_type = SMART_THERMAL_OVERRIDE_FOR;
+    _ovr_temp = st_override_temp(temp_c);
+    _ovr_rem_s = static_cast<uint32_t>(minutes) * 60UL;
+    _ovr_pending = false;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::set_override_manual(float temp_c) {
+    _ovr_type = SMART_THERMAL_OVERRIDE_MANUAL;
+    _ovr_temp = st_override_temp(temp_c);
+    _ovr_rem_s = 0;
+    _ovr_pending = false;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::set_away_until(uint8_t hour, uint8_t minute, float temp_c) {
+    if (hour > 23U || minute > 59U) return;
+    _ovr_type = SMART_THERMAL_OVERRIDE_AWAY;
+    _ovr_temp = st_override_temp(temp_c);
+    _ovr_away_mod = static_cast<uint16_t>(static_cast<uint16_t>(hour) * 60U + minute);
+    _ovr_rem_s = 0;
+    _ovr_pending = true;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+    resolve_override();
+}
+
+void smart_thermal_room::clear_override() {
+    _ovr_type = SMART_THERMAL_OVERRIDE_NONE;
+    _ovr_temp = NAN;
+    _ovr_rem_s = 0;
+    _ovr_pending = false;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::get_override_info(SMART_THERMAL_OverrideInfo* info) const {
+    if (info == NULL) return;
+    info->type = _ovr_type;
+    info->temp_c = _ovr_temp;
+    if (_ovr_type == SMART_THERMAL_OVERRIDE_NONE) {
+        info->remaining_min = 0;
+    } else if (_ovr_type == SMART_THERMAL_OVERRIDE_MANUAL || _ovr_pending) {
+        info->remaining_min = 0xFFFFU;
+    } else {
+        uint32_t m = (_ovr_rem_s + 59UL) / 60UL;
+        info->remaining_min = static_cast<uint16_t>((m > 0xFFFEUL) ? 0xFFFEUL : m);
+    }
+}
+
+void smart_thermal_room::set_vacation(uint32_t end_mono_s, float temp_c) {
+    _vac_on = true;
+    _vac_end = end_mono_s;
+    _vac_temp = st_override_temp(temp_c);
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::clear_vacation() {
+    _vac_on = false;
+    _pre_latched = false;
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+bool smart_thermal_room::get_vacation(uint32_t* end_mono_s, float* temp_c) const {
+    if (end_mono_s != NULL) *end_mono_s = _vac_end;
+    if (temp_c != NULL) *temp_c = _vac_temp;
+    return _vac_on;
+}
+
+void smart_thermal_room::force_on_for(uint16_t minutes) {
+    if (minutes == 0U) {
+        clear_force();
+        return;
+    }
+    if (minutes > 240U) minutes = 240U;
+    _force_rem_s = static_cast<uint32_t>(minutes) * 60UL;
+}
+
+void smart_thermal_room::clear_force() {
+    _force_rem_s = 0;
+}
+
+uint16_t smart_thermal_room::get_force_remaining_min() const {
+    return static_cast<uint16_t>((_force_rem_s + 59UL) / 60UL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Persistence                                                                */
+/* ------------------------------------------------------------------------- */
+
+static uint16_t st_params_crc(const SMART_THERMAL_Params* p) {
+    uint16_t crc = 0xFFFFU;
+    crc = smart_thermal_crc16_u16(crc, p->magic);
+    crc = smart_thermal_crc16_u16(crc, p->version);
+    crc = smart_thermal_crc16_f32(crc, p->k_per_h);
+    crc = smart_thermal_crc16_f32(crc, p->power_c_h);
+    crc = smart_thermal_crc16_f32(crc, p->tau_rad_min);
+    crc = smart_thermal_crc16_f32(crc, p->delay_mean_min);
+    crc = smart_thermal_crc16_f32(crc, p->delay_dev_min);
+    crc = smart_thermal_crc16_f32(crc, p->t_ext_virtual);
+    crc = smart_thermal_crc16_f32(crc, p->w_k);
+    crc = smart_thermal_crc16_f32(crc, p->w_power);
+    crc = smart_thermal_crc16_f32(crc, p->w_tau);
+    crc = smart_thermal_crc16_f32(crc, p->w_delay);
+    crc = smart_thermal_crc16_f32(crc, p->w_tev);
+    crc = smart_thermal_crc16(crc, reinterpret_cast<const uint8_t*>(p->gain_profile),
+                              SMART_THERMAL_PROFILE_SLOTS);
+    return crc;
+}
+
+void smart_thermal_room::export_params(SMART_THERMAL_Params* out) const {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->magic = SMART_THERMAL_PARAMS_MAGIC;
+    out->version = SMART_THERMAL_PARAMS_VERSION;
+    out->k_per_h = _k;
+    out->power_c_h = _p;
+    out->tau_rad_min = _tau;
+    out->delay_mean_min = _l_mean;
+    out->delay_dev_min = _l_dev;
+    out->t_ext_virtual = _tev;
+    out->w_k = _w_k;
+    out->w_power = _w_p;
+    out->w_tau = _w_tau;
+    out->w_delay = _w_l;
+    out->w_tev = _w_tev;
+    memcpy(out->gain_profile, _profile, sizeof(_profile));
+    out->crc = st_params_crc(out);
+}
+
+SMART_THERMAL_Err smart_thermal_room::import_params(const SMART_THERMAL_Params* in) {
+    if (in == NULL) return SMART_THERMAL_ERR_ARG;
+    if (in->magic != SMART_THERMAL_PARAMS_MAGIC || in->version != SMART_THERMAL_PARAMS_VERSION) {
+        return SMART_THERMAL_ERR_VERSION;
+    }
+    if (st_params_crc(in) != in->crc) return SMART_THERMAL_ERR_CRC;
+    bool ok = smart_thermal_is_valid(in->k_per_h) && in->k_per_h >= 1.0f / 200.0f &&
+              in->k_per_h <= 1.0f / 3.0f && smart_thermal_is_valid(in->power_c_h) &&
+              in->power_c_h >= 0.3f && in->power_c_h <= 10.0f && smart_thermal_is_valid(in->tau_rad_min) &&
+              in->tau_rad_min >= 3.0f && in->tau_rad_min <= 120.0f &&
+              smart_thermal_is_valid(in->delay_mean_min) && in->delay_mean_min >= 0.0f &&
+              in->delay_mean_min <= 30.0f && smart_thermal_is_valid(in->delay_dev_min) &&
+              in->delay_dev_min >= 0.0f && in->delay_dev_min <= 15.0f;
+    if (!ok) return SMART_THERMAL_ERR_ARG;
+    _k = in->k_per_h;
+    _p = in->power_c_h;
+    _tau = in->tau_rad_min;
+    _l_mean = in->delay_mean_min;
+    _l_dev = in->delay_dev_min;
+    _tev = in->t_ext_virtual;
+    _w_k = smart_thermal_clampf(in->w_k, 0.0f, 80.0f);
+    _w_p = smart_thermal_clampf(in->w_power, 0.0f, 60.0f);
+    _w_tau = smart_thermal_clampf(in->w_tau, 0.0f, 100.0f);
+    _w_l = smart_thermal_clampf(in->w_delay, 0.0f, 100.0f);
+    _w_tev = smart_thermal_clampf(in->w_tev, 0.0f, 30.0f);
+    memcpy(_profile, in->gain_profile, sizeof(_profile));
+    abort_learning();
+    _pred_age_s = ST_PRED_REFRESH_S;
+    return SMART_THERMAL_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Diagnostics                                                                */
+/* ------------------------------------------------------------------------- */
+
+uint8_t smart_thermal_room::get_output() const { return _out; }
+uint8_t smart_thermal_room::get_state() const { return _state; }
+uint8_t smart_thermal_room::get_mode() const { return _mode; }
+float smart_thermal_room::get_setpoint() const { return _setpoint; }
+float smart_thermal_room::get_room_temp() const { return _kf_ok ? _xt : static_cast<float>(NAN); }
+
+const char* smart_thermal_room::get_active_level_name() const {
+    if (_vac_on) return "VACATION";
+    if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY) return "AWAY";
+    if (_ovr_type != SMART_THERMAL_OVERRIDE_NONE) return "OVERRIDE";
+    if (!_local_ok) return "";
+    uint8_t lvl = SMART_THERMAL_LEVEL_OFF;
+    base_setpoint_at(0, &lvl);
+    return _sched.get_level_name(lvl);
+}
+
+bool smart_thermal_room::get_next_change(SMART_THERMAL_Change* out) const {
+    if (out == NULL) return false;
+    // skip switch points that do not change the effective setpoint (e.g. hidden by an override)
+    float s_now = setpoint_at(0);
+    uint16_t off = 0;
+    for (uint8_t i = 0; i < 16U; i++) {
+        uint16_t c = 0;
+        if (!next_change(off, static_cast<uint16_t>(SMART_THERMAL_MINUTES_PER_WEEK), &c)) return false;
+        float s = setpoint_at(c);
+        if (fabsf(s - s_now) > 0.05f) {
+            uint8_t lvl = SMART_THERMAL_LEVEL_OFF;
+            base_setpoint_at(c, &lvl);
+            out->in_min = c;
+            out->temp_c = s;
+            out->level = lvl;
+            return true;
+        }
+        off = c;
+    }
+    return false;
+}
+
+int16_t smart_thermal_room::get_preheat_start_in_min() const { return _pre_in_min; }
+float smart_thermal_room::get_predicted_arrival_temp() const { return _arrival; }
+float smart_thermal_room::get_predicted_peak() const { return _peak; }
+float smart_thermal_room::get_predicted_overshoot() const {
+    return (smart_thermal_is_valid(_peak) && smart_thermal_is_valid(_setpoint)) ? _peak - _setpoint : static_cast<float>(NAN);
+}
+float smart_thermal_room::get_virtual_t_ext() const { return _tev; }
+float smart_thermal_room::get_house_time_constant_h() const { return 1.0f / _k; }
+float smart_thermal_room::get_heating_power() const { return _p; }
+float smart_thermal_room::get_radiator_time_constant_min() const { return _tau; }
+float smart_thermal_room::get_boiler_delay_min() const { return _l_mean; }
+float smart_thermal_room::get_radiator_charge() const { return _xh; }
+float smart_thermal_room::get_internal_gain() const { return _xq; }
+uint8_t smart_thermal_room::get_model_confidence() const {
+    return static_cast<uint8_t>(conf_total() * 100.0f + 0.5f);
+}
+bool smart_thermal_room::is_window_open() const { return _win_on; }
+bool smart_thermal_room::is_anomaly() const { return _anom_on || _hold_s > 0UL; }
+float smart_thermal_room::get_heat_power_w() const { return _power_w; }
