@@ -708,6 +708,23 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 2. Prova su hardware reale: tempo di esecuzione di `update()` sul Mega (stima: decine di
    ms al minuto, fino a qualche centinaio con orizzonte di 24 h e `t_flow_c` impostato).
 3. Helper multi-zona `smart_thermal_group` (§13) e uso diretto della potenza misurata.
+4. **[DA SISTEMARE] Apprendimento con casa vuota.** Oggi vacanza e "giornata fuori"
+   escludono il profilo `q` dall'apprendimento (§4.4, §8). Sono invece i momenti migliori
+   per istruire il modello:
+   - **di notte** il raffreddamento dipende solo dal salto termico tra stanza ed esterno,
+     senza cucina né attività umane: dati ideali per `k` (e per la `T_ext` virtuale);
+   - **di giorno** l'unico disturbo possibile è il sole dalle finestre (se c'è e le
+     tapparelle sono alzate).
+
+   Da progettare: con casa vuota trattare `q` come noto (≈ 0 di notte, solo sole di
+   giorno), dare più peso alle stime di `k`, `P`, `τ_rad`, `L`, e capire come separare
+   o imparare il contributo solare.
+5. **[DA SISTEMARE] Portabilità dei dati tra ESP32 e AVR.** I blob di
+   `SMART_THERMAL_Params` e `SMART_THERMAL_Program` dipendono dall'allineamento della
+   piattaforma (§12) e non si possono spostare tra MCU. Non servono dati segreti: il
+   punto è avere un formato leggibile e portabile, invece di copiare la struttura grezza.
+   Da progettare: export/import delle due strutture in un formato indipendente dalla
+   piattaforma (testuale come §7.3, oppure binario serializzato campo per campo).
 
 ## 17. Variazioni rispetto al progetto approvato
 
