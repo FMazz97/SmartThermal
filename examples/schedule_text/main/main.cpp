@@ -2,8 +2,9 @@
  * SmartThermal - schedule_text (ESP-IDF)
  *
  * Loads a weekly program from text lines (as a remote front-end would forward them),
- * shows how errors are reported, prints the program back, stores it as a binary blob
- * with CRC and restores it into a second room.
+ * shows how errors are reported, prints the program and the learned model back, and
+ * copies both into a second room with the portable binary format (the same bytes on
+ * AVR and ESP32: an export from an Arduino Mega can be imported here and vice versa).
  */
 #include <stdio.h>
 #include <string.h>
@@ -42,13 +43,20 @@ extern "C" void app_main(void) {
     printf("program:\n");
     room.print_program(print_line);
 
-    // binary copy (e.g. for NVS) and restore
-    static SMART_THERMAL_Program blob;
-    room.get_program(&blob);
-    printf("binary program: %u bytes, crc 0x%04X\n", static_cast<unsigned>(sizeof(blob)), blob.crc);
+    printf("learned model (text export):\n");
+    room.print_model(print_line);
+
+    // portable binary copy (e.g. for NVS or to send to another board) and restore
+    static uint8_t prog[SMART_THERMAL_PROGRAM_BIN_MAX];
+    static uint8_t model[SMART_THERMAL_MODEL_BIN_SIZE];
+    size_t lp = room.export_program_bin(prog, sizeof(prog));
+    size_t lm = room.export_model_bin(model, sizeof(model));
+    printf("binary program: %u bytes, binary model: %u bytes\n", static_cast<unsigned>(lp),
+           static_cast<unsigned>(lm));
     static smart_thermal_room other;
     other.begin(NULL);
-    printf("restore: %d\n", static_cast<int>(other.set_program(&blob)));
+    printf("restore program: %d, model: %d\n", static_cast<int>(other.import_program_bin(prog, lp)),
+           static_cast<int>(other.import_model_bin(model, lm)));
     printf("Monday 07:00 setpoint on the copy: %.1f\n", other.get_setpoint_at(SMART_THERMAL_MON, 7 * 60));
 
     while (true) {

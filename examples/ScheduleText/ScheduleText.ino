@@ -1,18 +1,21 @@
 /*
  * SmartThermal - ScheduleText
  *
- * Edit the weekly program as text from the Serial Monitor (115200, newline ending).
- * This is what a remote front-end (Telegram bot, MQTT, web page) would do: forward
- * the text lines to parseLine() and show printProgram().
+ * Edit the weekly program (and the learned model) as text from the Serial Monitor
+ * (115200, newline ending). This is what a remote front-end (Telegram bot, MQTT, web
+ * page) would do: forward the text lines to parseLine() and show printProgram() /
+ * printModel(). The same lines copy a room from one board to another (AVR <-> ESP32).
  *
  *   L Comfort 21.0                       create or modify a level
  *   D Mon-Fri 06:30=Comfort 22:30=Eco    replace days (Mon..Sun, 1..7, ranges, lists, All)
  *   D Sat -                              clear a day
+ *   M Th=18.5 P=3.2 tau=33 L=4.5         set learned-model values (also W and Q lines)
  *   ?                                    print the program
- *   !                                    print the binary program size and CRC
+ *   %                                    print the learned model
+ *   !                                    print the size of the portable binary exports
  *
- * The program can be saved with getProgram() (EEPROM, NVS, file) and restored with
- * setProgram(): the CRC protects it.
+ * Program and model can be saved as text or with exportProgramBin() / exportModelBin()
+ * (EEPROM, NVS, file) and restored with the matching import: the CRC protects them.
  */
 #include <Arduino.h>
 #include <SmartThermal.h>
@@ -61,13 +64,15 @@ void loop() {
     len = 0;
     if (strcmp(buf, "?") == 0) {
       room.printProgram(printLine);
+    } else if (strcmp(buf, "%") == 0) {
+      room.printModel(printLine);
     } else if (strcmp(buf, "!") == 0) {
-      SMART_THERMAL_Program p;
-      room.getProgram(&p);
-      Serial.print(F("program "));
-      Serial.print(static_cast<unsigned>(sizeof(p)));
-      Serial.print(F(" bytes, crc 0x"));
-      Serial.println(p.crc, HEX);
+      static uint8_t bin[SMART_THERMAL_PROGRAM_BIN_MAX];
+      Serial.print(F("binary program "));
+      Serial.print(static_cast<unsigned>(room.exportProgramBin(bin, sizeof(bin))));
+      Serial.print(F(" bytes, binary model "));
+      Serial.print(static_cast<unsigned>(room.exportModelBin(bin, sizeof(bin))));
+      Serial.println(F(" bytes"));
     } else {
       uint8_t col = 0;
       SMART_THERMAL_Err e = room.parseLine(buf, &col);

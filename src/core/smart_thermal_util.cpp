@@ -88,6 +88,141 @@ bool smart_thermal_is_valid(float v) {
     return !isnan(v) && !isinf(v);
 }
 
+size_t smart_thermal_fmt_float(char* buf, size_t size, float v, uint8_t decimals) {
+    if (buf == NULL || size == 0U) return 0;
+    char tmp[20];
+    uint8_t n = 0;
+    if (!smart_thermal_is_valid(v) || fabsf(v) > 1.0e5f) {
+        tmp[n++] = 'n';
+        tmp[n++] = 'a';
+        tmp[n++] = 'n';
+    } else {
+        if (decimals > 5U) decimals = 5U;
+        uint32_t scale = 1UL;
+        for (uint8_t i = 0; i < decimals; i++) scale *= 10UL;
+        bool neg = v < 0.0f;
+        float a = neg ? -v : v;
+        uint32_t x = static_cast<uint32_t>(a * static_cast<float>(scale) + 0.5f);
+        uint32_t ip = x / scale;
+        uint32_t fp = x % scale;
+        char rev[20];
+        uint8_t r = 0;
+        for (uint8_t i = 0; i < decimals; i++) {
+            rev[r++] = static_cast<char>('0' + (fp % 10UL));
+            fp /= 10UL;
+        }
+        if (decimals > 0U) rev[r++] = '.';
+        do {
+            rev[r++] = static_cast<char>('0' + (ip % 10UL));
+            ip /= 10UL;
+        } while (ip > 0UL && r < 18U);
+        if (neg && x > 0UL) rev[r++] = '-';
+        while (r > 0U) tmp[n++] = rev[--r];
+    }
+    size_t len = (n < size - 1U) ? n : size - 1U;
+    memcpy(buf, tmp, len);
+    buf[len] = '\0';
+    return len;
+}
+
+static char st_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool smart_thermal_parse_float(const char** pp, float* out) {
+    const char* p = *pp;
+    if (st_lower(p[0]) == 'n' && st_lower(p[1]) == 'a' && st_lower(p[2]) == 'n') {
+        *out = NAN;
+        *pp = p + 3;
+        return true;
+    }
+    bool neg = false;
+    if (*p == '-' || *p == '+') {
+        neg = (*p == '-');
+        p++;
+    }
+    if (*p < '0' || *p > '9') return false;
+    uint32_t mant = 0;
+    int8_t exp10 = 0;
+    uint8_t digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (digits < 9U) {
+            mant = mant * 10UL + static_cast<uint32_t>(*p - '0');
+            if (mant != 0UL) digits++;
+        } else {
+            exp10++;
+        }
+        p++;
+    }
+    if (*p == '.' || *p == ',') {
+        p++;
+        if (*p < '0' || *p > '9') return false;
+        while (*p >= '0' && *p <= '9') {
+            if (digits < 9U) {
+                mant = mant * 10UL + static_cast<uint32_t>(*p - '0');
+                if (mant != 0UL) digits++;
+                exp10--;
+            }
+            p++;
+        }
+    }
+    float v = static_cast<float>(mant);
+    while (exp10 > 0) {
+        v *= 10.0f;
+        exp10--;
+    }
+    while (exp10 < 0) {
+        v /= 10.0f;
+        exp10++;
+    }
+    *out = neg ? -v : v;
+    *pp = p;
+    return true;
+}
+
+void smart_thermal_bw_u8(smart_thermal_bw* w, uint8_t v) {
+    if (!w->ok || w->pos + 1U > w->size) {
+        w->ok = false;
+        return;
+    }
+    w->buf[w->pos++] = v;
+}
+
+void smart_thermal_bw_u16(smart_thermal_bw* w, uint16_t v) {
+    smart_thermal_bw_u8(w, static_cast<uint8_t>(v & 0xFFU));
+    smart_thermal_bw_u8(w, static_cast<uint8_t>(v >> 8));
+}
+
+void smart_thermal_bw_f32(smart_thermal_bw* w, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    smart_thermal_bw_u16(w, static_cast<uint16_t>(bits & 0xFFFFUL));
+    smart_thermal_bw_u16(w, static_cast<uint16_t>(bits >> 16));
+}
+
+uint8_t smart_thermal_br_u8(smart_thermal_br* r) {
+    if (!r->ok || r->pos + 1U > r->size) {
+        r->ok = false;
+        return 0;
+    }
+    return r->buf[r->pos++];
+}
+
+uint16_t smart_thermal_br_u16(smart_thermal_br* r) {
+    uint16_t lo = smart_thermal_br_u8(r);
+    uint16_t hi = smart_thermal_br_u8(r);
+    return static_cast<uint16_t>(lo | static_cast<uint16_t>(hi << 8));
+}
+
+float smart_thermal_br_f32(smart_thermal_br* r) {
+    uint32_t lo = smart_thermal_br_u16(r);
+    uint32_t hi = smart_thermal_br_u16(r);
+    uint32_t bits = lo | (hi << 16);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 /* ------------------------------------------------------------------------- */
 
 SMART_THERMAL_Time smart_thermal_make_time(uint32_t mono_s, uint8_t wday_sunday0,
@@ -116,6 +251,7 @@ SMART_THERMAL_Inputs smart_thermal_make_inputs(const SMART_THERMAL_Time& time,
     in.heat_actual = SMART_THERMAL_HEAT_UNKNOWN;
     in.t_flow = NAN;
     in.heat_power_w = NAN;
+    in.t_return = NAN;
     return in;
 }
 
@@ -153,6 +289,11 @@ void smart_thermal_default_config(SMART_THERMAL_Config* c) {
     c->conf_min = 30U;
     c->force_max_c = 0.0f;
     c->heat_power_on_w = 100.0f;
+    c->night_start_min = 22U * 60U;
+    c->night_end_min = 5U * 60U;
+    c->pulse_dt_c = 15.0f;
+    c->pulse_timeout_min = 30U;
+    c->init_pulse_hcut = 0.33f;   /* ~15 min pulse with the initial delay and tau */
     c->init_house_tau_h = 25.0f;
     c->init_power_c_h = 2.0f;
     c->init_tau_rad_min = 25.0f;

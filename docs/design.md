@@ -1,9 +1,10 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **implementato in v0.1.0**. Le scelte cambiate o precisate durante
-> l'implementazione sono riportate nelle sezioni relative e riassunte in §17.
-> Ogni decisione qui riportata è stata concordata; le voci marcate **[APERTO]** sono
-> ancora da confermare (sezione 16).
+> Stato: **implementato in v0.1.0** (non ancora pubblicata), comprese le aggiunte del
+> secondo giro di progettazione: apprendimento con casa vuota (§4.4, §5.6), export
+> portabile testuale e binario (§12), impulso "scalda termosifoni" (§9.6).
+> Le scelte cambiate o precisate durante l'implementazione sono riportate nelle sezioni
+> relative e riassunte in §17. I punti ancora aperti sono in §16.
 
 ---
 
@@ -62,8 +63,11 @@ smart_thermal/
 │       ├── smart_thermal_types.h      ← tipi, enum, costanti condivisi
 │       ├── smart_thermal_util.h/.cpp  ← CRC, arrotondamenti, default, helper di tempo/ingressi
 │       ├── smart_thermal_schedule.h/.cpp
-│       ├── smart_thermal_text.cpp     ← formato testuale (escludibile)
-│       ├── smart_thermal_room.h/.cpp  ← ciclo di update, linea temporale, decisione, API
+│       ├── smart_thermal_text.cpp     ← formato testuale del programma (escludibile)
+│       ├── smart_thermal_room.h/.cpp  ← ciclo di update, linea temporale, decisione, API,
+│       │                                 impulso termosifoni
+│       ├── smart_thermal_room_text.cpp← formato testuale del modello appreso (escludibile)
+│       ├── smart_thermal_binary.cpp   ← export binario portabile di programma e modello
 │       ├── smart_thermal_model.cpp    ← osservatore e simulazione
 │       └── smart_thermal_learn.cpp    ← apprendimento, finestra, anomalie
 ├── examples/
@@ -145,6 +149,7 @@ typedef struct {
     int8_t  heat_actual;     // stato reale del riscaldamento: 1/0, oppure -1 = sconosciuto
     float   t_flow;          // mandata misurata °C, NAN = usa config t_flow_c
     float   heat_power_w;    // potenza idraulica misurata W (mandata, ritorno, portata), NAN = n.d.
+    float   t_return;        // ritorno misurato °C, NAN = n.d.
 } SMART_THERMAL_Inputs;
 // smart_thermal_make_inputs(time, t_room, t_ext) imposta i campi opzionali a "non disponibile".
 
@@ -159,6 +164,8 @@ uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in);   // 1 = ON,
   in v0.1 `heat_power_w` serve a ricavare lo stato reale del riscaldamento quando
   `heat_actual` è sconosciuto (`potenza > heat_power_on_w`, default 100 W) ed è esposto
   in diagnostica. `t_flow` misurata sostituisce `t_flow_c` nella correzione EN 442.
+  `t_flow` e `t_return` insieme fermano l'impulso "scalda termosifoni" e tarano la carica
+  che significa "termosifoni caldi" (§9.6).
   Evoluzione prevista: usare la potenza misurata al posto della carica virtuale `h`, così
   `L` e `τ_rad` diventano misure dirette invece che stime.
 
@@ -236,7 +243,7 @@ Feriali e festivi sono trattati in modo diverso:
 | :--- | :--- | :--- |
 | **Feriale** (maschera configurabile, default lun–ven) | sì | 0,5 (prudente) |
 | **Festivo** (gli altri giorni) | no: giornate poco ripetibili (fuori casa o in casa) | 0: solo il `q̂` attuale, che decade verso 0 |
-| Qualunque giorno con vacanza o "giornata fuori" attiva | no (casa vuota, falserebbe il profilo) | 0 |
+| Qualunque giorno con vacanza o "giornata fuori" attiva | no (casa vuota, falserebbe il profilo); in compenso i dati notturni pesano di più per il modello (§5.6) | 0 |
 
 Nella predizione il `q̂` attuale stimato dall'osservatore decade verso il profilo
 pesato (o verso 0) con una costante di circa 1 h. Un apporto previsto ma assente può
@@ -269,6 +276,10 @@ Su ESP32 il costo è trascurabile; sul Mega qualche decina di ms al minuto.
 | `τ_rad` | dopo ogni OFF con `h ≥ 0,5`, in ore "tranquille" del profilo (\|q_prior\| ≤ 0,3) | **forma** del calore rilasciato: due finestre consecutive di durata `W = clamp(τ, 10, 45)` min, `τ = W / ln(I1/I2)`; indipendente da `P` e dalla carica stimata. Peso ridotto se `q̂` cambia durante l'evento (cucina che inizia) |
 | `L` | a ogni ON con `h < 0,5` | percorso "ombra" senza riscaldamento: primo superamento di 0,12 °C, meno il tempo che un ritardo del primo ordine impiega ad accumularlo |
 | profilo `q` | giorni feriali, affidabilità ≥ soglia, termosifoni quasi freddi (`h < 0,3`), niente vacanza/assenza | media oraria, poi media mobile esponenziale (0,2 per giorno) |
+| `h_cut` (carica "termosifoni caldi") | a ogni ON con `h < 0,2`, solo se ci sono le sonde di mandata e ritorno | carica stimata nell'istante in cui `mandata − ritorno` scende sotto `pulse_dt_c` dopo esserci stata sopra (§9.6) |
+
+`q_prior` è il valore del profilo per l'ora corrente nei giorni feriali di casa abitata;
+vale 0 nei festivi e **sempre 0 con la casa vuota** (vacanza o giornata fuori).
 
 Senza `T_ext` (§10) `k` resta congelato e la `T_ext` virtuale assorbe le perdite;
 `P` continua a essere stimato rispetto alla `T_ext` virtuale (se aggiornata da meno di
@@ -290,16 +301,20 @@ w = w_fit · w_model · w_span · w_state
 | Fattore | Formula indicativa | Finestra aperta | Raffreddamento notturno |
 | :--- | :--- | :--- | :--- |
 | `w_fit`: regolarità | `exp(−(rms_residui / 0,05 °C)²)` sul fit della finestra | curva spezzata → ≈ 0 | curva dolce → ≈ 1 |
-| `w_model`: coerenza | `exp(−(\|osservato − previsto\| / 0,3 °C/h)²)` | crollo → 0 | ≈ 1 |
-| `w_span`: informatività | `min(1, durata/60 min) · min(1, ΔT/0,5 °C)` | breve → basso | lunga → 1 |
+| `w_model`: coerenza | `exp(−(\|osservato − previsto\| / s)²)`, con `s = 0,3 + 3·(1 − affidabilità del parametro)` °C/h: largo finché il parametro è poco noto, stretto quando è maturo | crollo → 0 | ≈ 1 |
+| `w_span`: informatività | `min(1, durata/60 min) · (0,3 + 0,7·min(1, ΔT/0,3 °C))` | breve → basso | lunga → 1 |
 | `w_state`: condizioni | 1 se le condizioni di §5.1 valgono, altrimenti 0 | | |
+| casa vuota di notte | × 1,5 (§5.6) | | |
+
+Gli eventi (`τ_rad`, `L`) hanno pesi propri: affidabilità dei parametri da cui dipendono,
+quantità di calore osservata, stabilità di `q̂` durante l'evento.
 
 ### 5.3 Aggiornamento, guadagno, oblio
 
 Per ogni parametro θ si accumula l'informazione `W`:
 
 ```text
-W ← min(λ·W + w, W_max)
+W ← min(W + w, W_max)
 θ ← θ + (w / W) · (θ_stima − θ)        poi saturato ai limiti di plausibilità
 ```
 
@@ -307,7 +322,17 @@ W ← min(λ·W + w, W_max)
 - A regime il guadagno minimo è `1/W_max`: è l'**oblio stagionale**, tarato su un tempo di
   dimezzamento di circa 2 settimane di dati buoni (es. per `k`, circa 14 notti).
 - Un singolo dato anche molto affidabile non sposta un parametro maturo più di quanto
-  pesa: ogni passo è limitato a ±20 % del valore corrente.
+  pesa: ogni passo è limitato a ±20 % del valore corrente (±50 % finché `W < 2`), con un
+  minimo assoluto per i parametri piccoli (`L` 3 min, `τ_rad` 5 min, `h_cut` 0,1).
+
+| Parametro | `W_max` (oblio) | `W` per affidabilità piena |
+| :--- | :--- | :--- |
+| `k` | 80 | 8 |
+| `P` | 60 | 6 |
+| `τ_rad` | 100 | 8 |
+| `L` | 100 | 8 |
+| `T_ext` virtuale | 30 | 4 |
+| `h_cut` | 20 | — |
 
 `L` si stima come media e dispersione (media mobile esponenziale della deviazione
 assoluta). La pre-accensione usa `L_media + 0,5·dispersione`, così i ritardi dovuti
@@ -315,7 +340,10 @@ all'acqua sanitaria sono coperti.
 
 ### 5.4 Anomalie
 
-Un evento è anomalo quando `|osservato − previsto|` resta oltre soglia per ≥ 3 campioni.
+Un evento è anomalo quando lo scarto tra la pendenza osservata (regressione sugli ultimi
+8 minuti) e quella del modello resta oltre soglia per ≥ 3 minuti. La soglia è
+`1,5·(1 + 2·(1 − affidabilità))` °C/h: larga finché il modello è poco noto. L'evento
+finisce dopo 5 minuti con lo scarto sotto metà soglia.
 È il caso di una finestra aperta, del forno acceso con la stanza vuota, o del bagno che
 accende i termosifoni senza che `heat_actual` lo sappia. Quando succede:
 
@@ -333,8 +361,29 @@ accende i termosifoni senza che `heat_actual` lo sappia. Quando succede:
 
 ### 5.5 Affidabilità esposta
 
-Si espone un solo valore, 0–100 %, che combina i `W/W_max` di `k`, `P`, `τ_rad` e `L`.
-Sotto la soglia `SMART_THERMAL_CONF_MIN` (default 30 %) si resta in modalità BASIC (§10).
+Si espone un solo valore, 0–100 %:
+`30 %·max(c_k, c_Tev) + 30 %·c_P + 20 %·c_τ + 20 %·c_L`, con `c = min(1, W / W_piena)`
+(tabella di §5.3). Sotto `conf_min` (default 30 %) si resta in modalità BASIC (§10).
+
+### 5.6 Casa vuota (vacanza e giornata fuori)
+
+Con la casa vuota non ci sono persone né cucina; nella **fascia notturna** (default
+22:00–05:00, `night_start_min` / `night_end_min`) non c'è nemmeno il sole. Sono i dati più
+puliti per il modello:
+
+- `q_prior = 0` per tutta l'assenza (il profilo della casa abitata non vale);
+- di notte l'osservatore tiene `q` vicino a 0 (varianza di processo ridotta da 0,6 a
+  0,1 °C/h per √h e richiamo verso 0 con costante 30 min), così gli scarti vengono
+  attribuiti a dispersioni e termosifoni;
+- segmenti ed eventi interamente nella notte di casa vuota pesano **× 1,5** (`k`, `P`,
+  `T_ext` virtuale, `τ_rad`, `L`);
+- di giorno, in assenza, l'unico disturbo è il sole: nessun segnale dedicato, si accetta
+  l'imprecisione e l'apprendimento resta quello normale;
+- il profilo `q` non viene aggiornato in assenza.
+
+Nessun ciclo di prova: i termosifoni si accendono solo se lo chiede la temperatura di
+vacanza impostata (`set_vacation(fine, temp)`) o la pre-accensione del rientro, e quei
+dati arrivano con affidabilità alta.
 
 ---
 
@@ -360,14 +409,16 @@ di 1 h solo in quelle due notti.
 0. **Accensione forzata attiva** (§8, `force_on_for`) → ON, indipendentemente dalla
    temperatura, dalla finestra aperta e dal guasto del sensore. Unico limite: la
    soglia di sicurezza `force_max_c`, se impostata.
-1. **Guasto del sensore interno** → comportamento configurabile (§10): default OFF.
-2. **Antigelo**: `T < 5,0 °C` → ON, finché `T ≥ 5,5 °C`. Vale sopra tutto il resto.
-3. **Finestra aperta attiva** (§9.5) → OFF.
-4. **Pre-accensione**: per ogni cambio verso l'alto di `S(t)` entro l'orizzonte (tetto
+1. **Impulso "scalda termosifoni" attivo** (§9.6) → ON, anche con finestra aperta o
+   sensore guasto, senza limite di temperatura della stanza.
+2. **Guasto del sensore interno** → comportamento configurabile (§10): default OFF.
+3. **Antigelo**: `T < 5,0 °C` → ON, finché `T ≥ 5,5 °C`. Vale sopra tutto ciò che segue.
+4. **Finestra aperta attiva** (§9.5) → OFF.
+5. **Pre-accensione**: per ogni cambio verso l'alto di `S(t)` entro l'orizzonte (tetto
    configurabile, 0 = solo limite di sicurezza a 24 h), si chiede ON se
    `now + predict_time_to_reach(S_next − margine_arrivo) ≥ t_cambio`.
    La condizione è monotona: ogni minuto di attesa la stanza è più fredda.
-5. **Regolazione** su `S_now`, predittiva, con **soglie a ±0,1 °C** (es. `S = 20,0`:
+6. **Regolazione** su `S_now`, predittiva, con **soglie a ±0,1 °C** (es. `S = 20,0`:
    accende a 19,9, spegne a 20,1):
    - **ON** se `T` prevista a `now + L` (restando spenti) è `≤ S_now − 0,1`;
    - **OFF** se `predict_peak(u=0) ≥ S_now + 0,1` (spegnimento anticipato).
@@ -375,19 +426,20 @@ di 1 h solo in quelle due notti.
    La banda di 0,2 °C vale circa 3 passi di quantizzazione del DS18B20 (0,0625 °C). In
    più la `T` usata è quella filtrata dall'osservatore, non la lettura grezza: questo
    basta contro i pendolamenti, senza tempi minimi.
-6. **Veti sulla regolazione** (non sulla pre-accensione):
+7. **Veti sulla regolazione** (non sulla pre-accensione):
    - **spegnimento anticipato a fine fascia**: se c'è un cambio verso il basso entro
-     l'orizzonte di coasting e `predict_T_at(t_cambio, u=0) ≥ S_now − margine_fine`, OFF;
+     4 h e `predict_T_at(t_cambio, u=0) ≥ S_now − margine_fine`, OFF;
    - **niente accensioni brevi prima di un cambio verso il basso**: se il prossimo cambio
      verso il basso arriva entro `guardia_breve` (default auto = `L + τ_rad`), e
      `T ≥ S_now − tolleranza_breve` e `T ≥ S_next`, ON viene negato.
-7. **Tempi minimi ON/OFF**: disponibili in configurazione ma **disattivati** (0) di
-   default. Le soglie a ±0,1 °C sono sufficienti.
+8. **Tempi minimi ON/OFF**: disponibili in configurazione ma **disattivati** (0) di
+   default. Le soglie a ±0,1 °C sono sufficienti. Non valgono per accensione forzata,
+   impulso, antigelo e finestra aperta.
 
 ### 6.3 Margine di arrivo
 
 All'ora di inizio fascia l'obiettivo è `S − 0,5 °C` (configurabile). Da quel momento
-interviene la regolazione del punto 5:
+interviene la regolazione del punto 6:
 
 - nelle giornate fredde il picco previsto resta sotto `S` più a lungo, quindi i
   termosifoni restano accesi ancora per un po' (circa mezz'ora);
@@ -398,7 +450,7 @@ interviene la regolazione del punto 5:
 
 `SMART_THERMAL_STATE_IDLE`, `_PREHEAT`, `_HEATING`, `_COASTING` (OFF sfruttando il calore
 residuo: spegnimento anticipato o fine fascia), `_WINDOW`, `_ANTIFREEZE`, `_FORCED`,
-`_FAULT`.
+`_FAULT`, `_PULSE` (impulso "scalda termosifoni").
 
 ---
 
@@ -428,6 +480,9 @@ typedef struct {
 } SMART_THERMAL_Program;     // ≈ 340 byte su AVR
 ```
 
+`SMART_THERMAL_Program` è la vista in memoria, comoda per costruire un programma da
+codice. Per salvare o trasferire il programma si usano gli export portabili di §12.
+
 ### 7.2 API (core snake_case; la facade deriva i nomi camelCase)
 
 ```cpp
@@ -447,6 +502,8 @@ bool    clear_day(uint8_t dow);
 SMART_THERMAL_Err set_program(const SMART_THERMAL_Program* p);   // validazione completa + CRC
 void              get_program(SMART_THERMAL_Program* p) const;   // riempie magic/version/crc
 void              print_program(void (*write)(const char* line)) const;  // testo leggibile
+size_t            export_program_bin(uint8_t* buf, size_t size) const;  // byte portabili (§12)
+SMART_THERMAL_Err import_program_bin(const uint8_t* buf, size_t len);
 
 // interrogazione
 float   get_setpoint_at(uint8_t dow, uint16_t minute) const;
@@ -481,18 +538,22 @@ SMART_THERMAL_Err parse_line(const char* line, uint8_t* err_pos);  // applica su
 void              print_program(void (*write)(const char* line)) const;
 ```
 
+- `parse_line()` è **unico** e smista in base alla prima lettera: `L`, `D` al programma,
+  `M`, `W`, `Q` al modello appreso (§12.1).
 - Ogni riga è atomica: se è sbagliata non modifica nulla, e `err_pos` indica il
   carattere che ha causato l'errore (per rispondere "errore alla colonna 14").
 - Livelli richiamati per nome o per indice.
-- Costo stimato su AVR: circa 1,5 KB di flash, nessuna RAM aggiuntiva se non lo stack
-  della riga. Escludibile con `#define SMART_THERMAL_NO_TEXT`.
+- Costo su AVR (misurato sul Mega): circa 2,5 KB di flash per il parser del programma,
+  nessuna RAM aggiuntiva se non lo stack della riga. Escludibile con
+  `#define SMART_THERMAL_NO_TEXT`.
 
 Confine di responsabilità con il codice esterno (es. bot Telegram):
 
 | Nella libreria | Nel codice esterno |
 | :--- | :--- |
 | Formato testuale del **programma** (è legato al modello dati e alla sua validazione) | Trasporto: Telegram, seriale tra Mega ed ESP01, MQTT… |
-| API strutturate per override, vacanza, giornata fuori, diagnostica | Comandi utente (`/fuori 18:30`, `/stato`, `/boost 22 30`), autenticazione, testi dei messaggi, lingua |
+| Formato testuale del **modello appreso** (§12.1) | |
+| API strutturate per override, vacanza, giornata fuori, accensione forzata, impulso, diagnostica (nessun comando testuale) | Comandi utente (`/fuori 18:30`, `/stato`, `/boost 22 30`), autenticazione, testi dei messaggi, lingua |
 | | Salvataggio in EEPROM/NVS |
 
 ---
@@ -506,6 +567,8 @@ void set_override_manual(float temp_c);                      // finché non vien
 void set_away_until(uint8_t hour, uint8_t minute, float temp_c); // giornata fuori, rientro alle hh:mm
 void force_on_for(uint16_t minutes);                         // ON per N minuti, ignora la temperatura
 void clear_force();
+void heat_radiators();                                       // impulso "scalda termosifoni" (§9.6)
+void clear_heat_radiators();
 void clear_override();
 void set_vacation(uint32_t end_mono_s, float temp_c);        // temp_c = NAN → solo antigelo
 void clear_vacation();
@@ -532,7 +595,10 @@ void clear_vacation();
     programmato a quell'ora, meno il margine di arrivo;
   - l'ora si esprime in ora locale, il formato più comodo da un comando remoto ("rientro
     alle 18:30"). Se è già passata, vale per il giorno dopo;
-  - durante l'assenza il profilo degli apporti interni non viene appreso (§4.4).
+  - durante l'assenza il profilo degli apporti interni non viene appreso (§4.4), ma i
+    dati notturni pesano di più per il modello (§5.6). Lo stesso vale per la vacanza.
+- Tutti gli override sono **solo API**: i comandi testuali o remoti li costruisce il codice
+  esterno.
 
 ---
 
@@ -540,20 +606,20 @@ void clear_vacation();
 
 ### 9.1 Pre-accensione
 
-Vedi §6.2 punto 4. Il tetto massimo è configurabile e disattivabile (0 = solo il limite
+Vedi §6.2 punto 5. Il tetto massimo è configurabile e disattivabile (0 = solo il limite
 di sicurezza a 24 h).
 
 ### 9.2 Spegnimento anticipato (anti-overshoot)
 
-Vedi §6.2 punto 5.
+Vedi §6.2 punto 6.
 
 ### 9.3 Spegnimento anticipato a fine fascia
 
-Vedi §6.2 punto 6, primo veto. Margine di fine fascia configurabile (default 0,5 °C).
+Vedi §6.2 punto 7, primo veto. Margine di fine fascia configurabile (default 0,5 °C).
 
 ### 9.4 Nessuna accensione breve prima di un cambio verso il basso
 
-Vedi §6.2 punto 6, secondo veto.
+Vedi §6.2 punto 7, secondo veto.
 
 ### 9.5 Finestra aperta
 
@@ -575,6 +641,35 @@ direttamente, quindi la si stima.
   bloccato per 60–120 minuti in base alla gravità (§5.4).
 - Disattivabile da configurazione.
 
+### 9.6 Impulso "scalda termosifoni"
+
+Accensione breve al solo scopo di scaldare i termosifoni: dura finché i termosifoni sono
+pieni d'acqua calda e iniziano a cedere calore, non fino a `h = 1` (servirebbero ~3·τ).
+
+```cpp
+void     heat_radiators();
+void     clear_heat_radiators();
+bool     is_heating_radiators() const;
+uint16_t get_pulse_remaining_min() const;   // stima del modello
+float    get_radiator_warm_charge() const;  // h_cut appreso
+```
+
+- **Con le sonde di mandata e ritorno** (`t_flow`, `t_return`): stop quando
+  `mandata − ritorno < pulse_dt_c` (default 15 °C), ma solo dopo che la differenza è
+  stata sopra la soglia almeno una volta: prima che la caldaia parta mandata e ritorno
+  sono entrambi freddi.
+- **Senza sonde**: stop quando la carica stimata `h` raggiunge `h_cut`. Il default
+  `init_pulse_hcut = 0,33` dà circa 15 minuti con i parametri iniziali (`L` = 5 min,
+  `τ_rad` = 25 min). Con l'apprendimento di `L` e `τ_rad` la durata si corregge da sola.
+- **Taratura**: a ogni accensione da termosifoni freddi (`h < 0,2`), se le sonde ci sono,
+  la carica stimata nell'istante in cui `mandata − ritorno` scende sotto soglia aggiorna
+  `h_cut`. Le sonde tarano così il modello: anche senza sonde, dopo, la durata resta quella
+  misurata. `h_cut` fa parte dell'export del modello.
+- **Timeout di sicurezza**: `pulse_timeout_min` (default 30 min).
+- Nessun tetto di temperatura della stanza; continua con finestra aperta e con sensore
+  guasto (in guasto, senza sonde, vale la durata stimata all'avvio dell'impulso).
+- Stato `SMART_THERMAL_STATE_PULSE`. A fine impulso torna la logica normale.
+
 ---
 
 ## 10. Modalità degradate
@@ -583,7 +678,7 @@ direttamente, quindi la si stima.
 | :--- | :--- | :--- |
 | `FULL` | `t_room` e `t_ext` valide, affidabilità ≥ soglia | modello completo, apprendimento completo |
 | `INDOOR_ONLY` | `t_ext` = NAN o non aggiornata da > 30 min (configurabile) | **T_ext virtuale** = `T + (pendenza_OFF − q_prior)/k`, aggiornata solo nei tratti affidabili OFF con `h ≈ 0`, mantenuta altrimenti. Pre-accensione e anti-overshoot attivi. `k` congelato; si apprendono `P` (rispetto alla `T_ext` virtuale), `τ_rad`, `L` e il profilo `q`. Va bene anche come modalità permanente senza sonda esterna. |
-| `BASIC` | affidabilità < soglia (primo avvio) | termostato con soglie ±0,1 °C + pre-accensione a tempo fisso (default 60 min) + spegnimento anticipato con i parametri di default. Raccoglie dati per l'apprendimento. |
+| `BASIC` | affidabilità < soglia (primo avvio) | termostato con soglie ±0,1 °C + pre-accensione a tempo fisso (default 60 min) + spegnimento anticipato con i parametri di default, con 0,2 °C di tolleranza in più sul picco previsto. Raccoglie dati per l'apprendimento. |
 | `NO_SCHEDULE` | ora locale non valida (`LOCAL_OK` assente) | regolazione sull'ultimo setpoint noto (all'avvio: setpoint di fallback, default 18 °C). Nessuna pre-accensione. |
 | `FAULT` | `t_room` non valida per > 3 min (configurabile) | uscita = `fault_mode`: **OFF (default)** oppure duty-cycle fisso (es. 10 min ON ogni 60) |
 
@@ -604,27 +699,90 @@ Getter `const`, senza effetti collaterali:
 - `get_radiator_charge()` (`h`, 0–1), `get_internal_gain()` (`q̂`);
 - `get_model_confidence()` (0–100 %);
 - `get_force_remaining_min()`, `get_override_info(...)` (tipo, temperatura, scadenza);
+- `is_heating_radiators()`, `get_pulse_remaining_min()`, `get_radiator_warm_charge()`;
+- `is_house_empty()` (vacanza o giornata fuori), `get_heat_power_w()`;
 - `is_window_open()`, `is_anomaly()`.
 
-Gli accumulatori `W`, gli stati del filtro e le finestre di stima **non** vengono esposti.
+Gli stati del filtro e le finestre di stima **non** vengono esposti. Gli accumulatori `W`
+non hanno un getter: compaiono solo nell'export del modello (riga `W`), necessari per
+replicare la stanza.
 
 ---
 
-## 12. Persistenza
+## 12. Persistenza ed export portabile
 
-Due blob indipendenti, ognuno con `magic`, `version` e `crc16`:
+Due export **separati**: il **programma** e il **modello appreso**. Insieme replicano la
+stanza, anche da una scheda all'altra (AVR ↔ ESP32). Il chiamante decide dove e quando
+salvarli (EEPROM, NVS, file; es. il modello ogni 6 h). La libreria non scrive su memorie
+permanenti.
 
-```cpp
-void              export_params(SMART_THERMAL_Params* out) const;      // modello appreso
-SMART_THERMAL_Err import_params(const SMART_THERMAL_Params* in);
-void              get_program(SMART_THERMAL_Program* out) const;       // §7.2
-SMART_THERMAL_Err set_program(const SMART_THERMAL_Program* in);
+### 12.1 Testo
+
+```text
+L Comfort 21.0                                              ← programma (print_program)
+D Mon-Fri 06:30=Comfort 08:30=Eco 17:30=Comfort 22:30=Notte
+M Th=18.45 P=3.181 tau=33.85 L=4.35 Ld=2.63 Tev=nan hc=0.330   ← modello (print_model)
+W k=75.5 P=37.1 tau=16.6 L=100.0 Tev=0.0 hc=0.0
+Q 0.00 0.00 ... 1.00 0.70 0.00 -0.05 0.00
 ```
 
-`SMART_THERMAL_Params` contiene `k, P, τ_rad, L` (media e dispersione), i `W`, il profilo
-`q[24]` e `T_ext` virtuale: circa 70 byte. Il chiamante decide dove e quando salvarlo
-(es. ogni 6 h, o alla variazione di affidabilità). Il layout binario dipende dalla
-piattaforma (allineamento): i blob non sono portabili tra AVR ed ESP32.
+| Riga | Chiavi |
+| :--- | :--- |
+| `M` | `Th` costante di tempo della casa `1/k` (h), `P` (°C/h), `tau` = `τ_rad` (min), `L` e `Ld` media e dispersione del ritardo (min), `Tev` `T_ext` virtuale (°C, `nan` = ignota), `hc` = `h_cut` |
+| `W` | informazione accumulata (`W` di §5.3) di `k`, `P`, `tau`, `L`, `Tev`, `hc` |
+| `Q` | 24 valori del profilo orario `q` (°C/h, ore 0–23), passo 0,05 |
+
+Tutte le righe rientrano nell'unico `parse_line()` (§7.3).
+
+**Nessuna versione: import tollerante.** Il formato è a chiavi nominate, quindi i dati
+si prendono così come sono:
+
+- chiave sconosciuta (es. aggiunta in una versione futura) → ignorata;
+- chiave mancante → il valore attuale resta;
+- valore fuori dai limiti di plausibilità (§4.1) → riportato nei limiti;
+- valore non numerico → errore di sintassi con colonna, e la riga non cambia nulla;
+- `Q` con meno di 24 valori aggiorna solo le prime ore; i valori in più sono ignorati.
+
+Perché serve comunque pensarci: la libreria non ricorda nulla tra un avvio e l'altro, ma
+i dati salvati in EEPROM sopravvivono a un aggiornamento del firmware. Al primo avvio con
+una libreria più nuova lo sketch rilegge byte scritti dalla versione precedente. Il testo
+a chiavi lo gestisce senza perdite.
+
+### 12.2 Binario portabile
+
+```cpp
+size_t            export_model_bin(uint8_t* buf, size_t size) const;     // 82 byte
+SMART_THERMAL_Err import_model_bin(const uint8_t* buf, size_t len);
+size_t            export_program_bin(uint8_t* buf, size_t size) const;   // ≤ 336 byte
+SMART_THERMAL_Err import_program_bin(const uint8_t* buf, size_t len);
+```
+
+```text
+'S' 'T' <formato=1> <tipo 'M'|'P'>  payload  <crc16 lo> <crc16 hi>
+modello:   k, P, τ_rad, L, Ld, Tev, h_cut, W×6 (float32 LE), profilo q[24] (int8)
+programma: n_livelli, livelli (nome[12], decimi °C int16 LE), 7 giorni (n, n×(minuto u16, livello u8))
+```
+
+- Scritto **campo per campo in little-endian**: gli stessi byte su AVR ed ESP32,
+  indipendenti dall'allineamento delle strutture.
+- Il buffer è del chiamante: la libreria non usa RAM propria
+  (`SMART_THERMAL_MODEL_BIN_SIZE`, `SMART_THERMAL_PROGRAM_BIN_MAX`).
+- Il byte di formato serve solo a riconoscere il layout: un formato sconosciuto è
+  rifiutato con `ERR_VERSION`, così lo sketch può ripiegare sul testo o sui valori
+  iniziali. CRC-16 contro EEPROM corrotta (`ERR_CRC`).
+- Import del modello: valori presi così come sono, riportati nei limiti. Import del
+  programma: validazione completa (§7.1), nulla cambia in caso di errore.
+
+### 12.3 Costo sul Mega (misurato, solo se lo sketch le chiama)
+
+Le funzioni non chiamate non vengono collegate (`--gc-sections`), quindi non serve una
+`#define` per escluderle.
+
+| Funzioni | Flash |
+| :--- | :--- |
+| `export_model_bin` + `import_model_bin` | ≈ 3,1 KB |
+| `export_program_bin` + `import_program_bin` | ≈ 1,9 KB |
+| `print_model` | ≈ 3,8 KB (formattazione dei float) |
 
 ---
 
@@ -671,6 +829,10 @@ condividono la caldaia e il circuito.
 | `learning_enable` | sì | |
 | `conf_min` | 30 % | affidabilità per uscire da `BASIC` |
 | `heat_power_on_w` | 100 W | potenza misurata sopra cui il riscaldamento è "acceso" |
+| `night_start_min` / `night_end_min` | 22:00 / 05:00 | fascia notturna della casa vuota (§5.6) |
+| `pulse_dt_c` | 15 °C | fine impulso: `mandata − ritorno` sotto questa soglia |
+| `pulse_timeout_min` | 30 | timeout di sicurezza dell'impulso (max 60) |
+| `init_pulse_hcut` | 0,33 | carica iniziale "termosifoni caldi" (≈ 15 min con i parametri iniziali) |
 | parametri iniziali `k, P, τ_rad, L` | §4.1 | sovrascrivibili prima dell'apprendimento |
 
 ---
@@ -679,11 +841,13 @@ condividono la caldaia e il circuito.
 
 - **Esempi** (Arduino ed ESP-IDF): stanza simulata con il modello di §4 e parametri
   "veri" diversi da quelli di default. La libreria li impara dal vivo e la seriale mostra
-  stati, previsioni e affidabilità. In più un esempio di caricamento e stampa del
-  programma.
+  stati, previsioni e affidabilità. In più un esempio di caricamento e stampa di
+  programma e modello, con copia binaria portabile in una seconda stanza.
 - **Test nativo** (`test/native/`, PC, `SMART_THERMAL_NATIVE`): simulazione di giorni
-  interi con `T_ext` variabile, finestre aperte, cucina e ritardi dell'acqua sanitaria.
-  Metriche: errore all'ora di arrivo, overshoot, tempo di convergenza dei parametri.
+  interi con `T_ext` variabile, finestre aperte, cucina, ritardi dell'acqua sanitaria e
+  una settimana di vacanza. Metriche: errore all'ora di arrivo, overshoot, tempo di
+  convergenza dei parametri. In più: export testuale e binario (round trip, tolleranza,
+  CRC, formato), impulso con e senza sonde, timeout.
 - Verifiche della skill: `check_versions.py`, `arduino-lint`, `pio pkg pack`,
   `compote --dry-run`, build `idf.py` fuori albero, banchi PlatformIO esterni.
 
@@ -692,9 +856,14 @@ ritardo 3 min o 9 min con acqua sanitaria, cucina nei feriali, DS18B20 quantizza
 
 | Scenario | Errore all'arrivo (medio / max) | Overshoot max | Parametri appresi |
 | :--- | :--- | :--- | :--- |
-| Sonda esterna, 28 giorni, finestra aperta il giorno 9 | 0,11 / 0,35 °C | 0,24 °C | 1/k 18,5 h, P 3,19, τ 33, L 4,6 |
-| Inverno freddo (Te da −6 a +2 °C) | 0,10 / 0,18 °C | 0,18 °C | 1/k 18,7 h, P 3,15, τ 33 |
-| Solo temperatura interna | 0,17 / 0,44 °C | 0,22 °C | P 3,10, τ 32 |
+| Sonda esterna, 28 giorni, finestra aperta il giorno 9 | 0,10 / 0,23 °C | 0,19 °C | 1/k 18,5 h, P 3,18, τ 34, L 4,4 |
+| Inverno freddo (Te da −6 a +2 °C) | 0,12 / 0,26 °C | 0,17 °C | 1/k ≈ 18,7 h, P ≈ 3,15, τ ≈ 33 |
+| Una settimana di vacanza a 16 °C (giorni 7–14) | 0,09 / 0,31 °C; rientro: +0,04 °C | 0,24 °C | 1/k 18,5 h, P 3,21, τ 34 |
+| Solo temperatura interna | 0,23 / 0,43 °C | 0,21 °C | P ≈ 3,1, τ ≈ 32 |
+
+Impulso "scalda termosifoni" (casa simulata con i parametri iniziali): 16 min senza
+sonde; 9 min con sonde (e `h_cut` tarato da 0,33 a 0,17); 30 min di timeout se la
+caldaia non parte.
 
 Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, avr-g++
 `-Wall -Wextra -Wconversion -Wsign-conversion` senza avvisi.
@@ -708,23 +877,8 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 2. Prova su hardware reale: tempo di esecuzione di `update()` sul Mega (stima: decine di
    ms al minuto, fino a qualche centinaio con orizzonte di 24 h e `t_flow_c` impostato).
 3. Helper multi-zona `smart_thermal_group` (§13) e uso diretto della potenza misurata.
-4. **[DA SISTEMARE] Apprendimento con casa vuota.** Oggi vacanza e "giornata fuori"
-   escludono il profilo `q` dall'apprendimento (§4.4, §8). Sono invece i momenti migliori
-   per istruire il modello:
-   - **di notte** il raffreddamento dipende solo dal salto termico tra stanza ed esterno,
-     senza cucina né attività umane: dati ideali per `k` (e per la `T_ext` virtuale);
-   - **di giorno** l'unico disturbo possibile è il sole dalle finestre (se c'è e le
-     tapparelle sono alzate).
-
-   Da progettare: con casa vuota trattare `q` come noto (≈ 0 di notte, solo sole di
-   giorno), dare più peso alle stime di `k`, `P`, `τ_rad`, `L`, e capire come separare
-   o imparare il contributo solare.
-5. **[DA SISTEMARE] Portabilità dei dati tra ESP32 e AVR.** I blob di
-   `SMART_THERMAL_Params` e `SMART_THERMAL_Program` dipendono dall'allineamento della
-   piattaforma (§12) e non si possono spostare tra MCU. Non servono dati segreti: il
-   punto è avere un formato leggibile e portabile, invece di copiare la struttura grezza.
-   Da progettare: export/import delle due strutture in un formato indipendente dalla
-   piattaforma (testuale come §7.3, oppure binario serializzato campo per campo).
+4. Verifica sull'impianto reale della durata dell'impulso e della taratura di `h_cut`
+   con le sonde di mandata e ritorno.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -735,4 +889,7 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 | Stima di `τ_rad` | eccesso di calore / `P·h0` | forma a due finestre, ore tranquille, peso sul cambio di `q̂` (§5.1) |
 | Profilo `q` | dati affidabili | anche termosifoni quasi freddi (`h < 0,3`) |
 | Segmenti di `P` | `h > 0,9` | `h > 0,6` con normalizzazione su `mean(h·φ)`: a regime le accensioni sono brevi |
-| File | `smart_thermal_room`, `smart_thermal_schedule` | core diviso in 6 `.cpp` (§1.1), stesse classi |
+| File | `smart_thermal_room`, `smart_thermal_schedule` | core diviso in 8 `.cpp` (§1.1), stesse classi |
+| Persistenza | blob `SMART_THERMAL_Params` / `SMART_THERMAL_Program` con magic e versione, dipendenti dalla piattaforma | testo tollerante senza versione + binario portabile con byte di formato (§12); `SMART_THERMAL_Params`, `export_params()`, `import_params()` rimossi |
+| Casa vuota | profilo `q` escluso dall'apprendimento | in più: `q_prior = 0`, notte con `q` ≈ 0 e dati pesati × 1,5 (§5.6) |
+| Override | forzatura, override di setpoint, assenza, vacanza | in più l'impulso "scalda termosifoni" (§9.6) e l'ingresso `t_return` |

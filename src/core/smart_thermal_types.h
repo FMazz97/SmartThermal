@@ -32,8 +32,12 @@
 
 #define SMART_THERMAL_PROGRAM_MAGIC     0x5350U /* "SP" */
 #define SMART_THERMAL_PROGRAM_VERSION   1U
-#define SMART_THERMAL_PARAMS_MAGIC      0x534DU /* "SM" */
-#define SMART_THERMAL_PARAMS_VERSION    1U
+
+/* Portable binary exports (little endian, field by field, same bytes on every MCU):
+ * "ST" + format + type ('M' model / 'P' program) + payload + CRC-16. */
+#define SMART_THERMAL_BIN_FORMAT        1U
+#define SMART_THERMAL_MODEL_BIN_SIZE    82U   /**< exact size of a model export */
+#define SMART_THERMAL_PROGRAM_BIN_MAX   336U  /**< largest program export */
 
 /* Day-of-week convention: 0 = Monday ... 6 = Sunday. */
 enum SMART_THERMAL_Dow {
@@ -85,6 +89,7 @@ typedef struct {
     int8_t heat_actual;   /**< real heating state 1/0 during the last interval, -1 = unknown */
     float  t_flow;        /**< measured flow temperature °C, NAN = use config t_flow_c */
     float  heat_power_w;  /**< measured hydraulic power W (flow, return, flow rate), NAN = n/a */
+    float  t_return;      /**< measured return temperature °C, NAN = n/a */
 } SMART_THERMAL_Inputs;
 
 /* ------------------------------------------------------------------------- */
@@ -99,7 +104,8 @@ enum SMART_THERMAL_State {
     SMART_THERMAL_STATE_WINDOW,        /**< off, open window detected */
     SMART_THERMAL_STATE_ANTIFREEZE,    /**< on, below the antifreeze threshold */
     SMART_THERMAL_STATE_FORCED,        /**< on, forced by force_on_for() */
-    SMART_THERMAL_STATE_FAULT          /**< room sensor fault, fault_mode applied */
+    SMART_THERMAL_STATE_FAULT,         /**< room sensor fault, fault_mode applied */
+    SMART_THERMAL_STATE_PULSE          /**< on, short pulse to warm the radiators up */
 };
 
 enum SMART_THERMAL_Mode {
@@ -214,34 +220,16 @@ typedef struct {
     uint8_t  conf_min;             /**< model confidence (%) required to leave BASIC */
     float    force_max_c;          /**< forced ON stops above this, 0 = disabled */
     float    heat_power_on_w;      /**< measured power above this means "heating active" */
+    uint16_t night_start_min;      /**< empty-house night window start (no sun, no people) */
+    uint16_t night_end_min;        /**< empty-house night window end */
+    float    pulse_dt_c;           /**< radiator pulse ends when flow - return drops below this */
+    uint16_t pulse_timeout_min;    /**< radiator pulse safety timeout */
+    float    init_pulse_hcut;      /**< initial radiator charge that means "radiators warm" */
     float    init_house_tau_h;     /**< initial 1/k */
     float    init_power_c_h;       /**< initial P */
     float    init_tau_rad_min;     /**< initial radiator time constant */
     float    init_delay_min;       /**< initial boiler delay */
 } SMART_THERMAL_Config;
-
-/* ------------------------------------------------------------------------- */
-/* Learned parameters (persistence)                                           */
-/* ------------------------------------------------------------------------- */
-
-/** Learned model. Binary layout is platform dependent: do not move it between MCUs. */
-typedef struct {
-    uint16_t magic;
-    uint16_t version;
-    float    k_per_h;
-    float    power_c_h;
-    float    tau_rad_min;
-    float    delay_mean_min;
-    float    delay_dev_min;
-    float    t_ext_virtual;
-    float    w_k;
-    float    w_power;
-    float    w_tau;
-    float    w_delay;
-    float    w_tev;
-    int8_t   gain_profile[SMART_THERMAL_PROFILE_SLOTS];  /**< 0.05 °C/h units */
-    uint16_t crc;
-} SMART_THERMAL_Params;
 
 /** Callback used by print_program(): receives one '\0' terminated line, no newline. */
 typedef void (*SMART_THERMAL_WriteFn)(const char* line);

@@ -176,7 +176,8 @@ static const char* PROGRAM[] = {
 };
 
 static void run_house(const char* title, int days, bool use_ext, float ext_base, bool window_event,
-                      int report_from_day, metrics* m, smart_thermal_room* room_out) {
+                      int report_from_day, metrics* m, smart_thermal_room* room_out, int vac_from = -1,
+                      int vac_to = -1) {
     printf("[%s]\n", title);
     smart_thermal_room room;
     SMART_THERMAL_Config cfg;
@@ -212,6 +213,13 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         float day_f = static_cast<float>(minute_abs) / 1440.0f;
         float te = outdoor(day_f, ext_base);
         float q = internal_gain(dow, mod, day);
+        bool away = (vac_from >= 0 && (day > vac_from || (day == vac_from && mod >= 8 * 60)) &&
+                     (day < vac_to || (day == vac_to && mod < 17 * 60 + 30)));
+        if (away) q = 0.0f;  // nobody at home
+        if (vac_from >= 0 && day == vac_from && mod == 8 * 60) {
+            // vacation until day vac_to 17:30, keeping 16 °C
+            room.set_vacation(mono0 + static_cast<uint32_t>(vac_to * 1440 + 17 * 60 + 30) * 60u, 16.0f);
+        }
 
         hs.window_k = 0.0f;
         if (window_event && day == 9 && mod >= 7 * 60 + 40 && mod < 7 * 60 + 55) hs.window_k = 2.5f;
@@ -234,8 +242,12 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         if (day >= report_from_day) {
             // arrival at the start of each comfort period (setpoint jumps up)
             bool start = (dow < 5 && (mod == 6 * 60 + 30 || mod == 17 * 60 + 30)) || (dow >= 5 && mod == 8 * 60);
+            if (start && room.get_setpoint() < 20.9f) start = false;  // vacation: no comfort period
             if (start) {
                 float err = hs.t - (21.0f - 0.5f);
+                if (vac_to >= 0 && day == vac_to && mod == 17 * 60 + 30) {
+                    printf("  return from vacation: arrival %.2f (err %+.2f)\n", hs.t, err);
+                }
                 m->arr_err_sum += fabsf(err);
                 m->arr_n++;
                 if (fabsf(err) > m->arr_err_max) m->arr_err_max = fabsf(err);
@@ -287,6 +299,120 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     if (room_out != NULL) *room_out = room;
 }
 
+static void test_exports(smart_thermal_room& room) {
+    printf("[exports]\n");
+    // binary model: portable bytes, exact round trip
+    uint8_t a[SMART_THERMAL_MODEL_BIN_SIZE], b[SMART_THERMAL_MODEL_BIN_SIZE];
+    size_t la = room.export_model_bin(a, sizeof(a));
+    CHECK(la == SMART_THERMAL_MODEL_BIN_SIZE, "model bin size %u", static_cast<unsigned>(la));
+    CHECK(room.export_model_bin(a, sizeof(a) - 1) == 0, "too small buffer");
+    smart_thermal_room other;
+    CHECK(other.import_model_bin(a, la) == SMART_THERMAL_OK, "model bin import");
+    size_t lb = other.export_model_bin(b, sizeof(b));
+    CHECK(lb == la && memcmp(a, b, la) == 0, "model bin round trip");
+    a[10] ^= 0x01;
+    CHECK(other.import_model_bin(a, la) == SMART_THERMAL_ERR_CRC, "model bin crc");
+    a[10] ^= 0x01;
+    a[2] = 99;
+    CHECK(other.import_model_bin(a, la) == SMART_THERMAL_ERR_VERSION, "model bin format");
+
+    // binary program
+    uint8_t pb[SMART_THERMAL_PROGRAM_BIN_MAX];
+    size_t lp = room.export_program_bin(pb, sizeof(pb));
+    smart_thermal_room other2;
+    CHECK(lp > 6 && other2.import_program_bin(pb, lp) == SMART_THERMAL_OK, "program bin %u", static_cast<unsigned>(lp));
+    CHECK(fabsf(other2.get_setpoint_at(SMART_THERMAL_TUE, 7 * 60) - 21.0f) < 0.01f, "program bin content");
+
+    // text model: print, parse in another room, same values (text rounding)
+    g_print[0] = '\0';
+    room.print_model(collect);
+    printf("%s", g_print);
+    smart_thermal_room other3;
+    char copy[2048];
+    strcpy(copy, g_print);
+    uint8_t pos = 0;
+    for (char* line = strtok(copy, "\n"); line != NULL; line = strtok(NULL, "\n")) {
+        CHECK(other3.parse_line(line, &pos) == SMART_THERMAL_OK, "model line '%s' pos %u", line, pos);
+    }
+    CHECK(fabsf(other3.get_heating_power() - room.get_heating_power()) < 0.001f, "text P");
+    CHECK(fabsf(other3.get_house_time_constant_h() - room.get_house_time_constant_h()) < 0.01f, "text Th");
+    CHECK(other3.get_model_confidence() == room.get_model_confidence(), "text confidence %u %u",
+          other3.get_model_confidence(), room.get_model_confidence());
+
+    // tolerant import: unknown keys ignored, out of range clamped, missing kept
+    CHECK(other3.parse_line("M P=99 future=1 tau=40", &pos) == SMART_THERMAL_OK, "tolerant M");
+    CHECK(fabsf(other3.get_heating_power() - 10.0f) < 0.001f, "P clamped");
+    CHECK(fabsf(other3.get_radiator_time_constant_min() - 40.0f) < 0.001f, "tau set");
+    CHECK(fabsf(other3.get_house_time_constant_h() - room.get_house_time_constant_h()) < 0.01f, "Th kept");
+    CHECK(other3.parse_line("M P=abc", &pos) == SMART_THERMAL_ERR_SYNTAX && pos == 4, "syntax pos %u", pos);
+    CHECK(fabsf(other3.get_heating_power() - 10.0f) < 0.001f, "atomic on error");
+    CHECK(other3.parse_line("Q 1 2", &pos) == SMART_THERMAL_OK, "short Q");
+}
+
+/* house plant matching the library defaults, for pulse tests */
+static void pulse_run(smart_thermal_room& room, bool sensors, bool boiler_fires, int* on_minutes) {
+    house hs;
+    hs.k = 1.0f / 25.0f;
+    hs.p = 2.0f;
+    hs.tau = 25.0f;
+    hs.t = 20.0f;
+    hs.h = 0.0f;
+    hs.delay_min = 5.0f;
+    hs.on_elapsed_min = 0.0f;
+    hs.cmd = 0;
+    hs.window_k = 0.0f;
+    int out = 0;
+    *on_minutes = 0;
+    SMART_THERMAL_Time tm;
+    tm.dow = SMART_THERMAL_WED;
+    tm.flags = SMART_THERMAL_TIME_MONO_OK | SMART_THERMAL_TIME_LOCAL_OK;
+    for (int m = 0; m < 240; m++) {
+        tm.mono_s = 5000u + static_cast<uint32_t>(m) * 60u;
+        tm.minute_of_day = static_cast<uint16_t>(600 + m);
+        for (int s = 0; s < 6; s++) house_step(&hs, out, 5.0f, 0.0f, 1.0f / 6.0f);
+        SMART_THERMAL_Inputs in = smart_thermal_make_inputs(tm, floorf(hs.t / 0.0625f + 0.5f) * 0.0625f, 5.0f);
+        if (sensors) {
+            // flow hot 3 min after ON, return following it in ~8 min
+            float on = hs.cmd ? hs.on_elapsed_min : 0.0f;
+            float flow = (boiler_fires && on >= 3.0f) ? 60.0f : 20.0f;
+            float frac = (on > 3.0f) ? (on - 3.0f) / 8.0f : 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            in.t_flow = flow;
+            in.t_return = boiler_fires ? 20.0f + (flow - 20.0f) * frac : 20.0f;
+        }
+        if (m == 60) room.heat_radiators();
+        out = room.update(in);
+        if (m >= 60 && out) (*on_minutes)++;
+        if (m >= 60 && !out) break;
+    }
+}
+
+static void test_pulse() {
+    printf("[radiator pulse]\n");
+    SMART_THERMAL_Config cfg;
+    smart_thermal_default_config(&cfg);
+    int on = 0;
+
+    smart_thermal_room r1;  // no program: antifreeze only, the room never asks for heat
+    r1.begin(&cfg);
+    pulse_run(r1, false, true, &on);
+    printf("  model only: %d min (h_cut %.2f)\n", on, r1.get_radiator_warm_charge());
+    CHECK(on >= 11 && on <= 19, "pulse without sensors ~15 min: %d", on);
+
+    smart_thermal_room r2;
+    r2.begin(&cfg);
+    float h0 = r2.get_radiator_warm_charge();
+    pulse_run(r2, true, true, &on);
+    printf("  flow/return: %d min, h_cut %.2f -> %.2f\n", on, h0, r2.get_radiator_warm_charge());
+    CHECK(on >= 7 && on <= 11, "pulse with sensors ~9 min: %d", on);
+    CHECK(r2.get_radiator_warm_charge() < h0, "h_cut calibrated by the sensors");
+
+    smart_thermal_room r3;
+    r3.begin(&cfg);
+    pulse_run(r3, true, false, &on);
+    CHECK(on == 30, "safety timeout 30 min: %d", on);
+}
+
 static void test_house() {
     metrics m;
     smart_thermal_room room;
@@ -303,14 +429,7 @@ static void test_house() {
     CHECK(m.arr_err_max < 0.9f, "max arrival error %.2f", m.arr_err_max);
     CHECK(m.over_max < 0.6f, "max overshoot %.2f", m.over_max);
 
-    // persistence round trip
-    SMART_THERMAL_Params p;
-    room.export_params(&p);
-    smart_thermal_room other;
-    CHECK(other.import_params(&p) == SMART_THERMAL_OK, "import");
-    CHECK(fabsf(other.get_heating_power() - room.get_heating_power()) < 1e-6f, "import value");
-    p.power_c_h += 0.1f;
-    CHECK(other.import_params(&p) == SMART_THERMAL_ERR_CRC, "import crc");
+    test_exports(room);
 
     metrics mc;
     smart_thermal_room roomc;
@@ -318,6 +437,16 @@ static void test_house() {
     CHECK(mc.arr_n > 0 && mc.arr_err_sum / mc.arr_n < 0.4f, "cold mean arrival error %.2f",
           mc.arr_err_sum / mc.arr_n);
     CHECK(mc.over_max < 0.6f, "cold max overshoot %.2f", mc.over_max);
+
+    metrics mv;
+    smart_thermal_room roomv;
+    run_house("house, one week of vacation at 16 C", 28, true, 6.0f, false, 7, &mv, &roomv, 7, 14);
+    CHECK(mv.arr_n > 0 && mv.arr_err_sum / mv.arr_n < 0.35f, "vacation mean arrival error %.2f",
+          mv.arr_err_sum / mv.arr_n);
+    CHECK(mv.arr_err_max < 0.9f, "vacation max arrival error %.2f", mv.arr_err_max);
+    g_print[0] = '\0';
+    roomv.print_model(collect);
+    printf("%s", g_print);
 
     metrics m2;
     smart_thermal_room room2;
@@ -390,6 +519,7 @@ static void test_overrides() {
 int main() {
     test_schedule();
     test_overrides();
+    test_pulse();
     test_house();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

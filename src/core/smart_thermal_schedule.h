@@ -49,6 +49,10 @@ class smart_thermal_schedule {
     SMART_THERMAL_Err set_program(const SMART_THERMAL_Program* p);
     void get_program(SMART_THERMAL_Program* p) const;
 
+    /** Portable bytes (little endian, same on every MCU), at most SMART_THERMAL_PROGRAM_BIN_MAX. */
+    size_t export_bin(uint8_t* buf, size_t size) const;
+    SMART_THERMAL_Err import_bin(const uint8_t* buf, size_t len);
+
     /* ---- queries ---- */
 
     /** Level active at a minute of the week (dow * 1440 + minute). OFF when empty. */

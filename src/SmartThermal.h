@@ -46,11 +46,16 @@ class SmartThermal {
     SMART_THERMAL_Err setProgram(const SMART_THERMAL_Program* p) { return _core.set_program(p); }
     void getProgram(SMART_THERMAL_Program* p) const { _core.get_program(p); }
     float getSetpointAt(uint8_t dow, uint16_t minute) const { return _core.get_setpoint_at(dow, minute); }
+    size_t exportProgramBin(uint8_t* buf, size_t size) const { return _core.export_program_bin(buf, size); }
+    SMART_THERMAL_Err importProgramBin(const uint8_t* buf, size_t len) {
+        return _core.import_program_bin(buf, len);
+    }
 #ifndef SMART_THERMAL_NO_TEXT
     SMART_THERMAL_Err parseLine(const char* line, uint8_t* errPos = NULL) {
         return _core.parse_line(line, errPos);
     }
     void printProgram(SMART_THERMAL_WriteFn write) const { _core.print_program(write); }
+    void printModel(SMART_THERMAL_WriteFn write) const { _core.print_model(write); }
 #endif
 
     /* overrides, vacation, force */
@@ -66,10 +71,14 @@ class SmartThermal {
     void forceOnFor(uint16_t minutes) { _core.force_on_for(minutes); }
     void clearForce() { _core.clear_force(); }
     uint16_t getForceRemainingMin() const { return _core.get_force_remaining_min(); }
+    void heatRadiators() { _core.heat_radiators(); }
+    void clearHeatRadiators() { _core.clear_heat_radiators(); }
+    bool isHeatingRadiators() const { return _core.is_heating_radiators(); }
+    uint16_t getPulseRemainingMin() const { return _core.get_pulse_remaining_min(); }
 
     /* persistence */
-    void exportParams(SMART_THERMAL_Params* out) const { _core.export_params(out); }
-    SMART_THERMAL_Err importParams(const SMART_THERMAL_Params* in) { return _core.import_params(in); }
+    size_t exportModelBin(uint8_t* buf, size_t size) const { return _core.export_model_bin(buf, size); }
+    SMART_THERMAL_Err importModelBin(const uint8_t* buf, size_t len) { return _core.import_model_bin(buf, len); }
     void resetLearning() { _core.reset_learning(); }
 
     /* diagnostics */
@@ -95,6 +104,8 @@ class SmartThermal {
     bool isWindowOpen() const { return _core.is_window_open(); }
     bool isAnomaly() const { return _core.is_anomaly(); }
     float getHeatPowerW() const { return _core.get_heat_power_w(); }
+    float getRadiatorWarmCharge() const { return _core.get_radiator_warm_charge(); }
+    bool isHouseEmpty() const { return _core.is_house_empty(); }
 
     /* helpers (camelCase wrappers of the free functions) */
     static SMART_THERMAL_Time makeTime(uint32_t monoS, uint8_t wdaySunday0, uint8_t hour, uint8_t minute) {

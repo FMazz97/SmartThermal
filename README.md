@@ -31,14 +31,19 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   charge and internal gains, so close restarts with warm radiators are handled.
 - Open-window detection (heating off, automatic resume), anomaly detection with a
   learning hold of 60-120 min depending on severity.
-- Overrides: until the next switch point, for N minutes, manual, day out with return
-  time; vacation; forced ON for N minutes.
+- Overrides (API only): until the next switch point, for N minutes, manual, day out with
+  return time; vacation; forced ON for N minutes; a short **radiator pulse** that only
+  warms the radiators up (ends when flow - return drops below 15 °C if measured,
+  otherwise when the model says the radiators are warm, about 15 min; 30 min cap).
+- Empty-house learning: during a vacation or a day out, the night window (22:00-05:00,
+  configurable) has no people, cooking or sun, so its data count more for the model.
 - Degraded modes: indoor-only (virtual outdoor temperature), basic thermostat while the
   model is not trusted yet, no-schedule before the clock is set, sensor fault.
-- Persistence through export/import of the learned model and of the program (with CRC);
-  you choose where to store them (EEPROM, NVS, file).
+- Persistence through two separate exports, program and learned model, both as text
+  lines and as portable bytes with CRC: identical on AVR and ESP32, so a room can be
+  copied from one board to another. You choose where to store them (EEPROM, NVS, file).
 - Optional inputs: real heating state (another thermostat may turn the boiler on),
-  measured flow temperature, measured hydraulic power.
+  measured flow and return temperatures, measured hydraulic power.
 
 ## How it works
 
@@ -117,6 +122,7 @@ discontinuities (no learning across them). `millis()` is not needed.
 SMART_THERMAL_Inputs in = smart_thermal_make_inputs(t, t_room, t_ext);
 in.heat_actual  = 1;      // optional: real heating state during the last minute (-1 unknown)
 in.t_flow       = 58.5f;  // optional: measured flow temperature
+in.t_return     = 41.0f;  // optional: measured return temperature
 in.heat_power_w = 4200;   // optional: measured hydraulic power (W)
 heat = room.update(in);
 ```
@@ -136,6 +142,27 @@ D <days> -                          clear days
 Each line is atomic; on error nothing changes and `errPos` points at the wrong column.
 Exclude the text code with `-D SMART_THERMAL_NO_TEXT`.
 
+## Exporting and copying a room
+
+```text
+L Comfort 21.0                                   program (print_program)
+D Mon-Fri 06:30=Comfort 08:30=Eco 17:30=Comfort 22:30=Eco
+M Th=18.45 P=3.181 tau=33.85 L=4.35 Ld=2.63 Tev=nan hc=0.330    learned model (print_model)
+W k=75.5 P=37.1 tau=16.6 L=100.0 Tev=0.0 hc=0.0
+Q 0.00 0.00 ... 1.00 0.70 0.00 -0.05 0.00
+```
+
+All these lines go back through the same `parse_line()`. Model lines are tolerant and
+carry no version: unknown keys are ignored, missing keys keep their value, values
+outside the plausibility limits are brought inside them. `Th` is the house time constant
+(h), `P` the radiator power (°C/h), `tau` the radiator time constant (min), `L`/`Ld` the
+boiler delay (min), `Tev` the virtual outdoor temperature, `hc` the radiator charge that
+means "warm", `W` the reliability of each value, `Q` the hourly internal gains (°C/h).
+
+The binary exports (`export_program_bin`, `export_model_bin`) write the same fields as
+little-endian bytes with a format byte and a CRC-16: 82 bytes for the model, at most
+336 for the program.
+
 ## Examples
 
 | Arduino | ESP-IDF | What |
@@ -146,7 +173,9 @@ Exclude the text code with `-D SMART_THERMAL_NO_TEXT`.
 ## Resources
 
 Measured with PlatformIO, `SimulatedRoom` on an Arduino Mega 2560: 1.3 KB RAM and 38 KB
-flash for the whole sketch. The core is plain C++ (no dynamic allocation, no virtual,
+flash for the whole sketch. Unused functions are not linked: on the Mega the binary
+model export/import adds about 3 KB of flash, the binary program 2 KB, the text model
+print 4 KB, only when called. They use no RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocation, no virtual,
 no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion` on AVR.
 
 ## Tests

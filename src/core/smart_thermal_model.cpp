@@ -16,6 +16,7 @@
 static const float ST_KF_SIGMA_T = 0.01f;   /* °C per sqrt(min): unmodelled room dynamics */
 static const float ST_KF_SIGMA_H = 0.01f;   /* per sqrt(min): radiator model error */
 static const float ST_KF_SIGMA_Q = 0.6f;    /* °C/h per sqrt(h): internal gains random walk */
+static const float ST_KF_SIGMA_Q_EMPTY = 0.1f; /* same, empty house at night */
 static const float ST_KF_R = 0.0009f;       /* (0.03 °C)^2: DS18B20 quantisation + noise */
 static const float ST_Q_MIN = -15.0f;
 static const float ST_Q_MAX = 15.0f;
@@ -23,6 +24,14 @@ static const float ST_Q_MAX = 15.0f;
 bool smart_thermal_room::ext_fresh() const {
     return _ext_seen &&
            _ext_age_s <= static_cast<uint32_t>(_cfg.ext_stale_min) * 60UL;
+}
+
+bool smart_thermal_room::empty_night() const {
+    // empty house at night: no people, no cooking, no sun -> internal gains are ~0
+    if (!is_house_empty() || !_local_ok) return false;
+    uint16_t a = _cfg.night_start_min;
+    uint16_t b = _cfg.night_end_min;
+    return (a <= b) ? (_mod >= a && _mod < b) : (_mod >= a || _mod < b);
 }
 
 float smart_thermal_room::phi(float t) const {
@@ -61,7 +70,8 @@ float smart_thermal_room::q_base(uint16_t off_min) const {
 }
 
 float smart_thermal_room::q_learn_prior() const {
-    if (!_local_ok || !workday_at(0)) return 0.0f;
+    // empty house: the inhabited-house profile does not apply (only the sun by day)
+    if (is_house_empty() || !_local_ok || !workday_at(0)) return 0.0f;
     return static_cast<float>(_profile[_mod / 60U]) * 0.05f;
 }
 
@@ -108,7 +118,10 @@ void smart_thermal_room::kf_step(float dt_s, float u_eff, float t_meas) {
     float n02 = r02;
     float n11 = f11 * _c11 * f11 + ST_KF_SIGMA_H * ST_KF_SIGMA_H * dt_min;
     float n12 = f11 * _c12;
-    float n22 = _c22 + ST_KF_SIGMA_Q * ST_KF_SIGMA_Q * dt_h;
+    // empty house at night: q is known (~0), keep it from absorbing model errors
+    bool quiet = empty_night();
+    float sq = quiet ? ST_KF_SIGMA_Q_EMPTY : ST_KF_SIGMA_Q;
+    float n22 = _c22 + sq * sq * dt_h;
 
     // update with the measured room temperature
     float y = t_meas - t1;
@@ -128,6 +141,7 @@ void smart_thermal_room::kf_step(float dt_s, float u_eff, float t_meas) {
     _c12 = n12 - k1 * n02;
     _c22 = n22 - k2 * n02;
     if (_c22 > 4.0f) _c22 = 4.0f;  // keep q from wandering without information
+    if (quiet) _xq *= expf(-dt_s / 1800.0f);
 
     // slow internal-gain reference for the anomaly detector (time constant 2 h)
     _q_slow += (_xq - _q_slow) * (dt_s / (dt_s + 7200.0f));

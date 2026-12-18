@@ -24,6 +24,7 @@ static const float ST_WMAX_TEV = 30.0f, ST_WC_TEV = 4.0f;
 static const float ST_SEG_COOL_MIN = 45.0f, ST_SEG_COOL_MAX = 120.0f;
 static const float ST_SEG_HEAT_MIN = 20.0f, ST_SEG_HEAT_MAX = 60.0f;
 static const float ST_L_THRESHOLD = 0.12f;      /* °C above the no-heat path */
+static const float ST_EMPTY_BOOST = 1.5f;       /* weight of data from an empty-house night */
 
 static float st_minf(float a, float b) { return a < b ? a : b; }
 static float st_maxf(float a, float b) { return a > b ? a : b; }
@@ -231,8 +232,10 @@ void smart_thermal_room::seg_add(float dt_s, float t, uint8_t type, uint8_t virt
         _seg.type = type;
         _seg.virt = virt;
         _seg.y0 = t;
+        _seg.empty = empty_night() ? 1U : 0U;
     } else {
         _seg.dur_s += static_cast<uint32_t>(dt_s);
+        if (!empty_night()) _seg.empty = 0;
     }
     float x = static_cast<float>(_seg.dur_s) / 60.0f;
     float y = t - _seg.y0;
@@ -274,6 +277,7 @@ void smart_thermal_room::seg_close() {
     float mdte = s.s_dte / n;
     float qp = s.s_q / n;
     float mean_t = s.y0 + s.sy / n;
+    float boost = (s.empty != 0U) ? ST_EMPTY_BOOST : 1.0f;
 
     if (s.type == 1U) {
         if (s.virt == 0U) {
@@ -282,12 +286,12 @@ void smart_thermal_room::seg_close() {
             if (k_est <= 0.0f) return;
             float c = conf_of(_w_k, ST_WC_K);
             float sc = 0.3f + 3.0f * (1.0f - c);
-            float w = w_fit * w_span * expf(-(dev / sc) * (dev / sc));
+            float w = w_fit * w_span * expf(-(dev / sc) * (dev / sc)) * boost;
             apply_param(&_k, &_w_k, k_est, w, ST_WMAX_K, 1.0f / 200.0f, 1.0f / 3.0f, 0.0f);
         } else {
             float te_est = mean_t + (slope - qp) / _k;
             if (te_est < -40.0f || te_est > mean_t) return;
-            float w = w_fit * w_span;
+            float w = w_fit * w_span * boost;
             if (w < 0.02f) return;
             if (!smart_thermal_is_valid(_tev)) {
                 _tev = te_est;
@@ -308,7 +312,7 @@ void smart_thermal_room::seg_close() {
     float c = conf_of(_w_p, ST_WC_P);
     float sc = 0.3f + 3.0f * (1.0f - c);
     float c_loss = (s.virt != 0U) ? conf_of(_w_tev, ST_WC_TEV) : conf_of(_w_k, ST_WC_K);
-    float w = w_fit * w_span * expf(-(dev / sc) * (dev / sc)) * (0.3f + 0.7f * c_loss);
+    float w = w_fit * w_span * expf(-(dev / sc) * (dev / sc)) * (0.3f + 0.7f * c_loss) * boost;
     apply_param(&_p, &_w_p, p_est, w, ST_WMAX_P, 0.3f, 10.0f, 0.0f);
 }
 
@@ -318,6 +322,7 @@ void smart_thermal_room::events_on_command_change(uint8_t cmd) {
     if (cmd != 0U) {
         _tau_on = false;
         _l_on = (_xh < 0.5f);
+        _l_empty = empty_night();
         _l_ts = _xt;
         _l_hs = _xh;
         _l_h0 = _xh;
@@ -326,6 +331,7 @@ void smart_thermal_room::events_on_command_change(uint8_t cmd) {
     } else {
         _l_on = false;
         _tau_on = (_xh >= 0.5f);
+        _tau_empty = empty_night();
         _tau_t0 = _xt;                                        // T at the start of the window
         _tau_h0 = smart_thermal_clampf(_tau, 10.0f, 45.0f);   // window length W (min)
         _tau_dev = _xq;                                       // internal gain at the start
@@ -343,6 +349,10 @@ void smart_thermal_room::events_step(float dt_s, float t) {
     float c_p = conf_of(_w_p, ST_WC_P);
     float c_tau = conf_of(_w_tau, ST_WC_TAU);
     float c_loss = ext_fresh() ? conf_of(_w_k, ST_WC_K) : conf_of(_w_tev, ST_WC_TEV);
+    if (!empty_night()) {
+        _l_empty = false;
+        _tau_empty = false;
+    }
 
     // Boiler delay: compare the room with a shadow path "as if still off".
     if (_l_on && _cmd != 0U) {
@@ -364,7 +374,8 @@ void smart_thermal_room::events_step(float dt_s, float t) {
             float rate = (_p / 60.0f) * phi(t) * (1.0f - _l_h0);
             float s_th = (rate > 0.0f) ? sqrtf(2.0f * _tau * ST_L_THRESHOLD / rate) : 0.0f;
             float l_est = smart_thermal_clampf(t_d - s_th, 0.0f, 30.0f);
-            float w = (0.3f + 0.7f * c_p) * (0.3f + 0.7f * c_tau) * ((_l_h0 < 0.3f) ? 1.0f : 0.5f);
+            float w = (0.3f + 0.7f * c_p) * (0.3f + 0.7f * c_tau) * ((_l_h0 < 0.3f) ? 1.0f : 0.5f) *
+                      (_l_empty ? ST_EMPTY_BOOST : 1.0f);
             float old_mean = _l_mean;
             float old_w = _w_l;
             apply_param(&_l_mean, &_w_l, l_est, w, ST_WMAX_L, 0.0f, 30.0f, 3.0f);
@@ -408,7 +419,8 @@ void smart_thermal_room::events_step(float dt_s, float t) {
                     float tau_est = win / logf(i1 / i2);
                     // internal gains changing during the event (cooking starting...) spoil it
                     float wq = expf(-(_tau_qdev / 0.3f) * (_tau_qdev / 0.3f));
-                    float w = (0.3f + 0.7f * c_loss) * st_minf(1.0f, i1 / 0.5f) * ((i2 > 0.05f) ? 1.0f : 0.5f) * wq;
+                    float w = (0.3f + 0.7f * c_loss) * st_minf(1.0f, i1 / 0.5f) * ((i2 > 0.05f) ? 1.0f : 0.5f) * wq *
+                              (_tau_empty ? ST_EMPTY_BOOST : 1.0f);
                     apply_param(&_tau, &_w_tau, tau_est, w, ST_WMAX_TAU, 3.0f, 120.0f, 5.0f);
                 }
                 _tau_on = false;
@@ -435,7 +447,7 @@ void smart_thermal_room::profile_step() {
         _prof_hour = hour;
     }
     // only with nearly cold radiators: q would otherwise absorb radiator-model errors
-    bool allowed = workday_at(0) && !_vac_on && _ovr_type != SMART_THERMAL_OVERRIDE_AWAY && _xh < 0.3f &&
+    bool allowed = workday_at(0) && !is_house_empty() && _xh < 0.3f &&
                    conf_total() * 100.0f >= static_cast<float>(_cfg.conf_min);
     if (allowed) {
         _prof_acc += _xq;

@@ -6,7 +6,7 @@
  * minute through update(), and returns 1 (heat) or 0 (no heat). It owns the weekly
  * program, a self-learning thermal model and the predictive logic: optimal preheat
  * start, early stop against radiator overshoot, early stop before a lower period,
- * open-window detection, overrides, vacation, forced ON, degraded modes.
+ * open-window detection, overrides, vacation, forced ON, radiator pulse, degraded modes.
  * See docs/design.md for the full design.
  *
  * Copyright (c) 2026 FMazz97 - MIT License
@@ -51,9 +51,19 @@ class smart_thermal_room {
     void get_program(SMART_THERMAL_Program* p) const;
     /** Program setpoint at a day/minute (antifreeze when OFF), overrides ignored. */
     float get_setpoint_at(uint8_t dow, uint16_t minute) const;
+    /** Program as portable bytes (same on every MCU). @return length, 0 if buf too small. */
+    size_t export_program_bin(uint8_t* buf, size_t size) const;
+    SMART_THERMAL_Err import_program_bin(const uint8_t* buf, size_t len);
 #ifndef SMART_THERMAL_NO_TEXT
+    /**
+     * Apply one text line: program lines (L, D) or learned-model lines (M, W, Q).
+     * See docs/design.md §7.3 and §12.
+     */
     SMART_THERMAL_Err parse_line(const char* line, uint8_t* err_pos = NULL);
+    /** Print the program (L, D lines). */
     void print_program(SMART_THERMAL_WriteFn write) const;
+    /** Print the learned model (M, W, Q lines). */
+    void print_model(SMART_THERMAL_WriteFn write) const;
 #endif
 
     /* ---- overrides (one at a time; a new one replaces the previous) ---- */
@@ -80,10 +90,21 @@ class smart_thermal_room {
     void clear_force();
     uint16_t get_force_remaining_min() const;
 
+    /**
+     * Short pulse that only warms the radiators up: ON until they are warm (flow - return
+     * below pulse_dt_c when measured, otherwise the learned radiator charge), at most
+     * pulse_timeout_min. No room temperature limit; continues with an open window.
+     */
+    void heat_radiators();
+    void clear_heat_radiators();
+    bool is_heating_radiators() const;
+    uint16_t get_pulse_remaining_min() const;   /**< model estimate, 0 when not running */
+
     /* ---- persistence of the learned model ---- */
 
-    void export_params(SMART_THERMAL_Params* out) const;
-    SMART_THERMAL_Err import_params(const SMART_THERMAL_Params* in);
+    /** Learned model as portable bytes (SMART_THERMAL_MODEL_BIN_SIZE). @return length or 0. */
+    size_t export_model_bin(uint8_t* buf, size_t size) const;
+    SMART_THERMAL_Err import_model_bin(const uint8_t* buf, size_t len);
     /** Forget everything learned and restart from the initial parameters. */
     void reset_learning();
 
@@ -111,6 +132,8 @@ class smart_thermal_room {
     bool is_window_open() const;
     bool is_anomaly() const;                   /**< anomaly running or learning on hold */
     float get_heat_power_w() const;            /**< last measured power (reserved), NAN if none */
+    float get_radiator_warm_charge() const;    /**< learned charge meaning "radiators warm" */
+    bool is_house_empty() const;               /**< vacation or day out active */
 
   private:
     /* simulation result */
@@ -129,6 +152,7 @@ class smart_thermal_room {
         float    st, sy, stt, sty, syy;
         float    s_dte, s_q, s_hphi, s_model;
         uint32_t dur_s;
+        uint8_t  empty;       /* 1 = every sample in an empty-house night */
     };
 
     /* ---- timeline (smart_thermal_room.cpp) ---- */
@@ -141,9 +165,16 @@ class smart_thermal_room {
     uint8_t decide(float t);
     bool check_preheat(float t, float s_now, float* target, uint16_t* at_off);
     void refresh_predictions(float s_now);
+    void flow_return_step(uint32_t dt_s);
+    void clamp_model();
+    float pulse_estimate_s() const;
+#ifndef SMART_THERMAL_NO_TEXT
+    SMART_THERMAL_Err parse_model_line(const char* line, uint8_t* err_pos);
+#endif
 
     /* ---- model (smart_thermal_model.cpp) ---- */
     bool ext_fresh() const;
+    bool empty_night() const;
     float phi(float t) const;
     float te_eff() const;
     float delay_pred_min() const;
@@ -180,6 +211,7 @@ class smart_thermal_room {
     /* learned model */
     float  _k, _p, _tau, _l_mean, _l_dev, _tev;
     float  _w_k, _w_p, _w_tau, _w_l, _w_tev;
+    float  _hcut, _w_hcut;  /* radiator charge meaning "radiators warm" */
     int8_t _profile[SMART_THERMAL_PROFILE_SLOTS];
 
     /* observer [T, h, q] and covariance */
@@ -203,6 +235,7 @@ class smart_thermal_room {
     uint32_t _tev_age_s;
     uint32_t _room_bad_s;
     float    _t_flow_live;
+    float    _t_ret;
     float    _power_w;
 
     /* command and output */
@@ -228,6 +261,15 @@ class smart_thermal_room {
     float    _vac_temp;
     uint32_t _force_rem_s;
     uint32_t _fault_s;
+
+    /* radiator pulse and flow/return calibration */
+    bool     _pulse_on;
+    bool     _pulse_armed;
+    bool     _pulse_new;    /* first step after the request: its dt elapsed before it */
+    uint32_t _pulse_s;
+    float    _pulse_est_s;
+    bool     _fr_on;
+    bool     _fr_armed;
 
     /* preheat latch and cached predictions */
     bool     _pre_latched;
@@ -255,9 +297,11 @@ class smart_thermal_room {
     /* learning state */
     segment  _seg;
     bool     _tau_on;
+    bool     _tau_empty;
     float    _tau_t0, _tau_h0, _tau_phi0, _tau_int, _tau_dev, _tau_qdev;
     uint32_t _tau_s;
     bool     _l_on;
+    bool     _l_empty;
     float    _l_ts, _l_hs, _l_h0;
     uint32_t _l_s;
     uint8_t  _l_hits;

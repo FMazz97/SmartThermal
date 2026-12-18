@@ -29,4 +29,38 @@ float smart_thermal_clampf(float v, float lo, float hi);
 /** true when v is a finite number. */
 bool smart_thermal_is_valid(float v);
 
+/**
+ * Format v with a fixed number of decimals (0..5) into buf; "nan" when not finite.
+ * printf("%f") is not available on AVR. @return written length.
+ */
+size_t smart_thermal_fmt_float(char* buf, size_t size, float v, uint8_t decimals);
+
+/**
+ * Parse "[+-]digits[.digits]" ('.' or ',') or "nan" (any case). Advances *pp.
+ * @return false on syntax error (*pp unchanged).
+ */
+bool smart_thermal_parse_float(const char** pp, float* out);
+
+/* Portable little-endian byte writer / reader (bounds checked). */
+typedef struct {
+    uint8_t* buf;
+    size_t   size;
+    size_t   pos;
+    bool     ok;
+} smart_thermal_bw;
+
+typedef struct {
+    const uint8_t* buf;
+    size_t         size;
+    size_t         pos;
+    bool           ok;
+} smart_thermal_br;
+
+void smart_thermal_bw_u8(smart_thermal_bw* w, uint8_t v);
+void smart_thermal_bw_u16(smart_thermal_bw* w, uint16_t v);
+void smart_thermal_bw_f32(smart_thermal_bw* w, float v);
+uint8_t smart_thermal_br_u8(smart_thermal_br* r);
+uint16_t smart_thermal_br_u16(smart_thermal_br* r);
+float smart_thermal_br_f32(smart_thermal_br* r);
+
 #endif /* SMART_THERMAL_UTIL_H */

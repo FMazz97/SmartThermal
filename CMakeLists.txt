@@ -8,6 +8,8 @@ idf_component_register(
         "src/core/smart_thermal_model.cpp"
         "src/core/smart_thermal_learn.cpp"
         "src/core/smart_thermal_room.cpp"
+        "src/core/smart_thermal_room_text.cpp"
+        "src/core/smart_thermal_binary.cpp"
     INCLUDE_DIRS
         "src/core"
 )
