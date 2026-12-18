@@ -73,10 +73,13 @@ smart_thermal/
 ├── examples/
 │   ├── SimulatedRoom/        (Arduino, stanza simulata: gira senza hardware)
 │   ├── ScheduleText/         (Arduino, editor testuale del programma da seriale)
+│   ├── Benchmark/            (Arduino, tempi e memoria sulla scheda, scenario in bench_sim.h)
 │   ├── simulated_room/       (ESP-IDF)
-│   └── schedule_text/        (ESP-IDF)
-├── test/native/              ← test su PC (simulazione di giorni interi) — escluso dai pacchetti
-└── scripts/, .githooks/, .github/, .gitattributes
+│   ├── schedule_text/        (ESP-IDF)
+│   └── benchmark_idf/        (ESP-IDF; non "benchmark": su Windows coinciderebbe con Benchmark/)
+├── test/native/              ← test su PC e riferimento del benchmark — escluso dai pacchetti
+└── scripts/                  ← check_versions.py, serial_csv_logger.py (logger CSV da seriale)
+    .githooks/, .github/, .gitattributes
 ```
 
 ### 1.2 Deviazioni concordate dalla skill dual-framework
@@ -843,6 +846,17 @@ condividono la caldaia e il circuito.
   "veri" diversi da quelli di default. La libreria li impara dal vivo e la seriale mostra
   stati, previsioni e affidabilità. In più un esempio di caricamento e stampa di
   programma e modello, con copia binaria portabile in una seconda stanza.
+- **Benchmark** (Arduino `Benchmark`, ESP-IDF `benchmark_idf`): lo stesso scenario del test
+  nativo (`bench_sim.h`, due copie identiche, verificate dalla build PC) gira sulla scheda
+  alla massima velocità per 28 giorni simulati più 2 con orizzonte di 24 h (caso peggiore).
+  Una riga CSV per ora simulata: stanza, uscita, stato, tempo medio e massimo di
+  `update()` in µs, memoria minima libera (AVR: RAM tra heap e stack con stack painting;
+  ESP32: stack del task), parametri appresi, errore all'arrivo. Commenti `#`, colonne in
+  `#cols:`, modello finale in `#M`/`#W`/`#Q`. La build PC scrive lo stesso CSV in
+  `test/native/out/bench_pc.csv` come riferimento. Serve a chiudere il punto aperto 2 di
+  §16 e a verificare che i calcoli float su AVR diano gli stessi risultati.
+- **Logger** `scripts/serial_csv_logger.py`: righe `#` nel file `_info.txt`, intestazione
+  da `#cols:`, registrazione automatica alla connessione.
 - **Test nativo** (`test/native/`, PC, `SMART_THERMAL_NATIVE`): simulazione di giorni
   interi con `T_ext` variabile, finestre aperte, cucina, ritardi dell'acqua sanitaria e
   una settimana di vacanza. Metriche: errore all'ora di arrivo, overshoot, tempo di
@@ -874,8 +888,10 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 
 1. `compote component upload --dry-run` e `arduino-lint` non sono stati eseguiti (non
    installati nell'ambiente di sviluppo): da fare prima del primo rilascio.
-2. Prova su hardware reale: tempo di esecuzione di `update()` sul Mega (stima: decine di
-   ms al minuto, fino a qualche centinaio con orizzonte di 24 h e `t_flow_c` impostato).
+2. Benchmark su Mega (18/12/2026): risultati identici al riferimento PC, RAM libera minima
+   5,9 KB, `update()` in media 31 ms, picchi di 0,5 s (1 s con orizzonte di 24 h) nella
+   ricerca del preriscaldo. Accettabile con una chiamata al minuto; la libreria blocca il
+   chiamante per quel tempo, il programma principale ne tiene conto (es. buffer seriali).
 3. Helper multi-zona `smart_thermal_group` (§13) e uso diretto della potenza misurata.
 4. Verifica sull'impianto reale della durata dell'impulso e della taratura di `h_cut`
    con le sonde di mandata e ritorno.

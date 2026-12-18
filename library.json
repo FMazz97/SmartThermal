@@ -50,6 +50,15 @@
       ]
     },
     {
+      "name": "Arduino_Benchmark",
+      "base": "examples/Benchmark",
+      "files": [
+        "Benchmark.ino",
+        "bench_sim.h",
+        "platformio.ini"
+      ]
+    },
+    {
       "name": "ESP-IDF_simulated_room",
       "base": "examples/simulated_room",
       "files": [
@@ -64,6 +73,17 @@
       "base": "examples/schedule_text",
       "files": [
         "main/main.cpp",
+        "main/CMakeLists.txt",
+        "CMakeLists.txt",
+        "platformio.ini"
+      ]
+    },
+    {
+      "name": "ESP-IDF_benchmark_idf",
+      "base": "examples/benchmark_idf",
+      "files": [
+        "main/main.cpp",
+        "main/bench_sim.h",
         "main/CMakeLists.txt",
         "CMakeLists.txt",
         "platformio.ini"

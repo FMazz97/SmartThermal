@@ -1,0 +1,4 @@
+dependencies:
+  fmazz97/smart_thermal:
+    version: "*"
+    override_path: "../../../" # for local deployment

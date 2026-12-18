@@ -9,6 +9,7 @@ issues: "https://github.com/FMazz97/SmartThermal/issues"
 examples:
   - path: ./examples/simulated_room
   - path: ./examples/schedule_text
+  - path: ./examples/benchmark_idf
 
 files:
   exclude:
@@ -19,6 +20,7 @@ files:
     - "examples/*/platformio.ini"
     - "examples/SimulatedRoom/**"
     - "examples/ScheduleText/**"
+    - "examples/Benchmark/**"
     - "test/**"
     - ".gitattributes"
     - ".gitignore"

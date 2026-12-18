@@ -169,6 +169,13 @@ little-endian bytes with a format byte and a CRC-16: 82 bytes for the model, at 
 | :--- | :--- | :--- |
 | `SimulatedRoom` | `simulated_room` | controller against a simulated house, accelerated time |
 | `ScheduleText` | `schedule_text` | edit/print the program as text, binary save and restore |
+| `Benchmark` | `benchmark_idf` | 30 simulated days at full speed: CPU time of `update()`, lowest free memory, learned model, as CSV |
+
+The benchmark prints CSV rows plus `#` comment lines (`#cols:` names the columns).
+`scripts/serial_csv_logger.py` (needs `pip install pyserial`) records it: the columns come
+from the board, comments go to a `_info.txt` file next to the CSV, recording can start
+as soon as the port opens. `test\native\build_msvc.bat` also writes the PC reference of
+the same scenario to `test/native/out/bench_pc.csv`.
 
 ## Resources
 
@@ -177,6 +184,10 @@ flash for the whole sketch. Unused functions are not linked: on the Mega the bin
 model export/import adds about 3 KB of flash, the binary program 2 KB, the text model
 print 4 KB, only when called. They use no RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocation, no virtual,
 no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion` on AVR.
+
+`Benchmark` on a Mega 2560: `update()` takes about 30 ms on average, up to 0.5 s (1 s with
+a 24 h preheat horizon) while it searches the preheat start. The call blocks for that
+time: size your serial receive buffers accordingly.
 
 ## Tests
 
