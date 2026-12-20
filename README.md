@@ -17,6 +17,9 @@ self-learning thermal model of the room, and uses it to:
 - **learn continuously** with reliability weights: a smooth night cooling counts fully,
   an open window or cooking counts little or nothing.
 
+The goal is a warm house at the time you set, not a room held to a tenth of a degree: it
+works with the room sensor alone (outdoor and flow/return probes are optional helps).
+
 No hardware access, no HAL: sensors, clock, relay and storage stay in your sketch.
 
 ## Features
@@ -33,8 +36,9 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   charge and internal gains, so close restarts with warm radiators are handled.
 - `k`, `P` and `tau` are also identified **together** at every heating cycle, against seven
   virtual radiators simulated in the background: fast rooms (internal insulation, attics)
-  are learned too. Supported range: house time constant from 5 h without flow/return
-  probes, from 3 h with them (details in the design document).
+  are learned too. Supported range: house time constant from 5 h, with or without
+  flow/return probes; with probes the learned model is more accurate in faster rooms
+  (details in the design document).
 - Open-window detection (heating off, automatic resume): the room must lose heat at least
   twice as fast as usual, so a late boiler start is not taken for a window. Anomaly
   detection with a learning hold of 60-120 min depending on severity.
@@ -214,7 +218,9 @@ that time: size your serial receive buffers accordingly.
 not know (cold nights, cooking, domestic-hot-water delays also in the middle of a heating
 cycle, an open window, indoor-only operation, a reboot, flow/return probes, slow and fast
 rooms, rooms with a light and a heavy part, 15 to 20 °C program steps) and checks learning,
-arrival temperature, overshoot and false windows. The GitHub workflow
+arrival temperature, overshoot and false windows. The cases inside the supported range
+run with 8 random sequences and are checked on the median, plus a bound on the worst run:
+a single trajectory depends on the platform's math library. The GitHub workflow
 `native-tests.yml` builds the core with `-Werror` on Linux and runs the tests.
 
 ```bat

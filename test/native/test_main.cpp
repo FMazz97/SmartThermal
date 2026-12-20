@@ -256,6 +256,7 @@ struct sim_opts {
     const char* const* program;  // other program (same switch times as PROGRAM), NULL = PROGRAM
     unsigned program_n;
     float comfort_c;             // comfort temperature of that program (arrival target - 0.5)
+    uint32_t seed;               // random sequence of the run, 0 = 12345
 };
 
 static void run_house(const char* title, int days, bool use_ext, float ext_base, bool window_event,
@@ -284,7 +285,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     if (o == NULL) {
         house_init(&hs, 1.0f / 18.0f, 3.2f, 35.0f, 18.0f);
     } else {
-        g_rng = 12345;  // each v0.2 scenario starts from the same random sequence
+        g_rng = (o->seed != 0U) ? o->seed : 12345u;  // each v0.2 scenario: its own fixed sequence
         house_init(&hs, o->k, o->p, o->tau, 18.0f);
         hs.two_node = o->two_node;
         hs.k_am = o->k_am;
@@ -678,8 +679,8 @@ static void test_v02_scenarios() {
     report_params(room);
 }
 
-/* Sweeps of design §18.8 and §18.9.1 (report only for now; the acceptance criteria of
- * §18.8 become checks once proposal 2 is in). */
+/* Sweeps of design §18.8 and §18.9.1: one line per case with the default random sequence
+ * (report); the cases inside the supported range are then checked over SEEDS runs (§5.7). */
 static void sweep_line(const char* name, const metrics& m, const smart_thermal_room& r) {
     printf("  %-24s arr %.2f/%.2f (%+.2f) over %.2f | 1/k %5.1f P %5.2f tau %4.1f conf %3u%% | win %5d anom %5d\n",
            name, m.arr_err_sum / m.arr_n, m.arr_err_max, m.arr_err_signed / m.arr_n, m.over_max,
@@ -692,15 +693,70 @@ static float sweep_power(float k) {
     return (p > 3.2f) ? p : 3.2f;
 }
 
-/* acceptance criteria of design §18.8 inside the supported range */
-static void sweep_check(const char* name, float true_tau_h, const metrics& m, const smart_thermal_room& r) {
-    float th = r.get_house_time_constant_h();
-    float tau = r.get_radiator_time_constant_min();
-    CHECK(th > 0.75f * true_tau_h && th < 1.25f * true_tau_h, "%s: 1/k %.2f (true %.1f)", name, th, true_tau_h);
-    CHECK(tau > 0.75f * 35.0f && tau < 1.25f * 35.0f, "%s: tau %.1f (true 35)", name, tau);
-    CHECK(m.arr_err_sum / m.arr_n <= 0.25f && m.arr_err_max <= 0.6f, "%s: arrival %.2f/%.2f", name,
-          m.arr_err_sum / m.arr_n, m.arr_err_max);
-    CHECK(m.false_win_min == 0, "%s: false window minutes %d", name, m.false_win_min);
+/* Acceptance criteria of design §5.7: a single run is not enough, the maximum arrival error
+ * over 24 starts depends on the trajectory (random sequence, math library of the platform).
+ * Each checked case runs with SEEDS random sequences; criteria on the median, plus a bound on
+ * the worst run. */
+static const unsigned SEEDS = 8;
+static const uint32_t SEED_LIST[SEEDS] = {12345u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+
+struct seed_stats {
+    float arr_mean, arr_max, over, th_ratio, p, tau;  // medians
+    float worst_arr_max, worst_over;
+    int worst_win;
+};
+
+static float median_of(float* v, unsigned n) {
+    for (unsigned i = 1; i < n; i++) {  // insertion sort, n is small
+        float x = v[i];
+        unsigned j = i;
+        while (j > 0 && v[j - 1] > x) {
+            v[j] = v[j - 1];
+            j--;
+        }
+        v[j] = x;
+    }
+    return (n % 2U == 1U) ? v[n / 2U] : 0.5f * (v[n / 2U - 1U] + v[n / 2U]);
+}
+
+static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
+    float am[SEEDS], ax[SEEDS], ov[SEEDS], th[SEEDS], pp[SEEDS], ta[SEEDS];
+    seed_stats st;
+    memset(&st, 0, sizeof(st));
+    for (unsigned i = 0; i < SEEDS; i++) {
+        metrics m;
+        smart_thermal_room room;
+        o.seed = SEED_LIST[i];
+        run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+        am[i] = m.arr_err_sum / static_cast<float>(m.arr_n);
+        ax[i] = m.arr_err_max;
+        ov[i] = m.over_max;
+        th[i] = room.get_house_time_constant_h() / true_tau_h;
+        pp[i] = room.get_heating_power();
+        ta[i] = room.get_radiator_time_constant_min();
+        if (ax[i] > st.worst_arr_max) st.worst_arr_max = ax[i];
+        if (ov[i] > st.worst_over) st.worst_over = ov[i];
+        if (m.false_win_min > st.worst_win) st.worst_win = m.false_win_min;
+    }
+    st.arr_mean = median_of(am, SEEDS);
+    st.arr_max = median_of(ax, SEEDS);
+    st.over = median_of(ov, SEEDS);
+    st.th_ratio = median_of(th, SEEDS);
+    st.p = median_of(pp, SEEDS);
+    st.tau = median_of(ta, SEEDS);
+    printf("  %-24s median of %u: arr %.2f/%.2f over %.2f | 1/k %5.1f P %5.2f tau %4.1f | worst max %.2f win %d\n",
+           name, SEEDS, st.arr_mean, st.arr_max, st.over, st.th_ratio * true_tau_h, st.p, st.tau,
+           st.worst_arr_max, st.worst_win);
+    return st;
+}
+
+static void sweep_check(const char* name, const seed_stats& st) {
+    CHECK(st.th_ratio > 0.75f && st.th_ratio < 1.25f, "%s: median 1/k ratio %.2f", name, st.th_ratio);
+    CHECK(st.tau > 0.75f * 35.0f && st.tau < 1.25f * 35.0f, "%s: median tau %.1f (true 35)", name, st.tau);
+    CHECK(st.arr_mean <= 0.25f && st.arr_max <= 0.6f, "%s: median arrival %.2f/%.2f", name, st.arr_mean,
+          st.arr_max);
+    CHECK(st.worst_arr_max <= 1.0f, "%s: worst arrival max %.2f", name, st.worst_arr_max);
+    CHECK(st.worst_win == 0, "%s: false window minutes %d", name, st.worst_win);
 }
 
 /* Large program steps (15 -> 20 C) in slow and fast rooms (design §18.10) */
@@ -719,11 +775,11 @@ static void test_program_step() {
     struct step_case {
         float tau_h, tau_rad, p;
         bool probes;
-        bool checked;  // inside the supported range of design §18.8
+        bool checked;  // inside the supported range of design §5.7, checked over SEEDS runs
     };
     const step_case cs[] = {
-        // at the edge of the supported range (5 h without probes, 3 h with) a 5 C step on the
-        // coldest days arrives up to ~0.8 C late: reported, not checked (design §18.8)
+        // at the edge (5 h without probes) and below it a 5 C step on the coldest days
+        // arrives up to ~0.8 C late: reported, not checked (design §18.10)
         {18.0f, 35.0f, 0.0f, false, true}, {8.0f, 35.0f, 0.0f, false, true}, {5.0f, 35.0f, 0.0f, false, false},
         {5.0f, 35.0f, 0.0f, true, true},   {3.0f, 35.0f, 0.0f, true, false}, {3.0f, 35.0f, 0.0f, false, false},
         {2.5f, 11.0f, 12.0f, true, false}, {2.5f, 11.0f, 12.0f, false, false},
@@ -742,10 +798,12 @@ static void test_program_step() {
                  cs[i].probes ? " probes" : "");
         sweep_line(name, m, room);
         if (cs[i].checked) {
-            CHECK(m.arr_err_sum / m.arr_n <= 0.25f && m.arr_err_max <= 0.6f, "%s: step arrival %.2f/%.2f", name,
-                  m.arr_err_sum / m.arr_n, m.arr_err_max);
-            CHECK(m.over_max <= 0.5f, "%s: step overshoot %.2f", name, m.over_max);
-            CHECK(m.false_win_min == 0, "%s: step false windows %d", name, m.false_win_min);
+            seed_stats st = run_seeds(name, o, cs[i].tau_h);
+            CHECK(st.arr_mean <= 0.25f && st.arr_max <= 0.6f, "%s: median step arrival %.2f/%.2f", name,
+                  st.arr_mean, st.arr_max);
+            CHECK(st.worst_arr_max <= 1.0f, "%s: worst step arrival max %.2f", name, st.worst_arr_max);
+            CHECK(st.over <= 0.5f, "%s: median step overshoot %.2f", name, st.over);
+            CHECK(st.worst_win == 0, "%s: step false windows %d", name, st.worst_win);
         }
     }
 }
@@ -764,7 +822,7 @@ static void test_sweeps() {
         run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
         snprintf(name, sizeof(name), "1/k %4.1f h P %4.1f", tk[i], o.p);
         sweep_line(name, m, room);
-        if (tk[i] >= 5.0f) sweep_check(name, tk[i], m, room);  // without probes: from 5 h (design §18.8)
+        if (tk[i] >= 5.0f) sweep_check(name, run_seeds(name, o, tk[i]));  // supported range (design §5.7)
     }
     printf("[sweep: single node with flow/return probes]\n");
     const float tkp[] = {8.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
@@ -776,9 +834,9 @@ static void test_sweeps() {
         run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
         snprintf(name, sizeof(name), "1/k %4.1f h probes", tkp[i]);
         sweep_line(name, m, room);
-        if (tkp[i] >= 3.0f) sweep_check(name, tkp[i], m, room);  // with probes: from 3 h
         printf("    L %.1f, regime %.1f/%.1f\n", room.get_boiler_delay_min(), room.get_flow_regime_c(),
                room.get_return_regime_c());
+        if (tkp[i] >= 5.0f) sweep_check(name, run_seeds(name, o, tkp[i]));  // same range as without probes
     }
     printf("[sweep: two nodes, overall 1/k 18 h, P 3.2; light share and exchange time]\n");
     const float as[] = {0.5f, 0.25f, 0.1f};

@@ -24,6 +24,14 @@ calore (`1`) o no (`0`), con tre obiettivi:
    stanza oltre il setpoint.
 3. **Autoapprendimento** continuo e pesato per affidabilità, che si adatta alla stagione.
 
+**Principio guida.** La libreria è un termostato programmabile che impara: lo scopo è
+trovare la casa calda all'ora impostata, non tenere una stanza al decimo di grado. I
+parametri appresi servono a decidere quando accendere e quando spegnere, non sono una
+misura da laboratorio: la loro precisione conta solo finché migliora l'arrivo. Tutto deve
+funzionare con la sola sonda della stanza (e, se c'è, quella esterna): le sonde di mandata e
+ritorno sono un aiuto facoltativo, mai un requisito. Criteri e test si giudicano su questo
+(§5.7, §15).
+
 Non-obiettivi: pilotare I/O, leggere sensori, gestire NTP, scrivere su EEPROM/NVS.
 Tutto questo resta al programma che usa la libreria.
 
@@ -478,12 +486,26 @@ minuti e le stime si falsano a vicenda. L'evento li stima **insieme**:
   `τ_rad` non si imparava più in quel modo, perché il metodo a due finestre è stato tolto;
 - costo: 7 esponenziali per `update`, circa 340 byte di stato.
 
-**Campo supportato** (scansione nei test, 28 giorni): `1/k` e `τ_rad` entro ±25 % e arrivo
-medio ≤ 0,25 °C / massimo ≤ 0,6 °C per `1/k` ≥ 5 h senza sonde e ≥ 3 h con le sonde.
-Sotto, il limite è il ritardo `L`: senza sonde si stima con il percorso "ombra", che usa
-`k` e `τ_rad`, e viene appreso 1–3 min alto; in una stanza che si riaccende ogni 15–20 min
-quell'errore pesa. Il caso è considerato al limite: per stanze così veloci servono le sonde
-(`L` misurato). Dettagli e misure in §18.8.
+**Campo supportato**: `1/k` ≥ 5 h, **con o senza sonde** di mandata e ritorno. Le stanze
+normali stanno molto sopra (case abitate: 10–30 h). Criteri, verificati nei test su una
+scansione di 28 giorni ripetuta con 8 semi casuali (§15):
+
+- sulla **mediana** degli 8 risultati: arrivo medio ≤ 0,25 °C, arrivo massimo ≤ 0,6 °C,
+  `1/k` e `τ_rad` entro ±25 % dal vero, nessuna finestra falsa;
+- sul **caso peggiore** degli 8: arrivo massimo ≤ 1,0 °C, nessuna finestra falsa.
+
+Un solo risultato non basta: il massimo su 24 partenze dipende dalla traiettoria, che cambia
+con il seme casuale e con la libreria matematica (glibc e MSVC arrotondano `expf` in modo
+diverso e dopo qualche giorno le simulazioni si separano). Criteri tarati su una sola
+traiettoria passano per caso su una piattaforma e falliscono sull'altra (prima esecuzione
+del CI, §16).
+
+Sotto i 5 h la regolazione funziona ancora ma l'arrivo non è garantito. Senza sonde il
+limite è il ritardo `L`: si stima con il percorso "ombra", che usa `k` e `τ_rad`, e viene
+appreso 1–3 min alto; in una stanza che si riaccende ogni 15–20 min quell'errore pesa. Le
+sonde misurano `L` e rendono `1/k` molto più preciso fra 3 e 5 h (mediana intorno a +25 % a
+3 h), ma l'arrivo massimo resta sopra 0,6 °C: non estendono il campo supportato, lo rendono
+più robusto. Dettagli e misure in §18.8.
 
 ---
 
@@ -996,7 +1018,8 @@ La v0.2 non aggiunge campi di configurazione: soglie e costanti del terzo giro (
   e binario (round trip, tolleranza, CRC, formati 1 e 2), `nopre`, impulso con e senza sonde
   e sul ritorno di regime, timeout, riavvio con modello e programma ripristinati,
   scansioni di §5.7 e cambi di programma 15 → 20 °C, con i criteri di accettazione come
-  verifiche nel campo supportato (159 verifiche).
+  verifiche nel campo supportato: ogni caso verificato gira con 8 semi casuali, criteri
+  sulla mediana più un limite sul caso peggiore (§5.7). 163 verifiche, circa 10 s.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1063,8 +1086,11 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 3. Helper multi-zona `smart_thermal_group` (§13).
 4. Verifica sull'impianto reale delle sonde: impulso sul ritorno di regime, `L` misurato,
    carica misurata e taratura di `h_cut`.
-5. Prima esecuzione del job CI su Linux (§15): sul PC di sviluppo non c'è un compilatore a
-   64 bit con `unsigned long` a 64 bit.
+5. Job CI su Linux (§15). Prima esecuzione (20/12/2026): il core compila senza avvisi con
+   g++ 15 a 64 bit; i test si fermavano su un `/*` dentro un commento (`-Wcomment`,
+   corretto). Seconda esecuzione: 3 verifiche delle stanze veloci fallite perché i criteri
+   erano tarati su una sola traiettoria; rivisti in verifiche su 8 semi e campo supportato
+   da 5 h anche con le sonde (§5.7, §18.8). Da confermare con la prossima esecuzione.
 6. Errore di avr-gcc 7.3.0 (punto 2), da segnalare. Stesso compilatore in PlatformIO
    (`toolchain-atmelavr` 1.70300) e nell'IDE Arduino (pacchetto "Arduino AVR Boards" 1.8.8,
    `avr-gcc 7.3.0-atmel3.6.1-arduino7`).
@@ -1088,8 +1114,10 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    `ScheduleText` e `SimulatedRoom` con il rimedio, nulla con gcc 16.1 senza rimedio. A
    indagine chiusa si decide se tenerlo.
    Il rimedio nella libreria resta comunque, finché Arduino distribuisce la 7.3.
-7. Stanze sotto il campo supportato (§5.7): senza sonde `L` stimato alto; con le sonde il
-   ritorno di regime non si impara se i cicli sono troppo brevi. Considerate al limite.
+7. Stanze sotto il campo supportato (`1/k` < 5 h, §5.7): senza sonde `L` stimato alto; con
+   le sonde il modello è più preciso ma l'arrivo massimo supera 0,6 °C e sotto 3 h il
+   ritorno di regime non si impara. Considerate al limite: regolazione funzionante, arrivo
+   non garantito.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -1616,9 +1644,28 @@ nella casa di riferimento.
 
 #### Campo supportato e limite del ritardo `L` senza sonde
 
+> **Rivisto dopo la prima esecuzione del CI** (20/12/2026). Le misure sopra e il limite "3 h
+> con le sonde" venivano da una sola traiettoria per caso, quella del seme 12345 su MSVC.
+> Su Linux (glibc) 3 verifiche ai bordi fallivano. Ripetendo su Windows con 12 semi, i
+> criteri passavano tutti solo con il seme originale. Mediane sui 12 semi (arrivo medio /
+> massimo, `1/k` appreso / vero):
+>
+> | `1/k` | Senza sonde | Con le sonde |
+> | :--- | :--- | :--- |
+> | 6 h | 0,15 / 0,44, 1,06 | 0,15 / 0,52, 0,92 |
+> | 5 h | 0,19 / 0,55, 1,14 | 0,18 / 0,56, 0,94 |
+> | 4 h | 0,29 / 0,82, 1,24 | 0,23 / 0,70, 1,02 |
+> | 3 h | 0,27 / 0,96, 1,50 | 0,20 / 0,56, 1,25 |
+>
+> Decisione: criteri sulla mediana di 8 semi più un limite sul caso peggiore (§5.7), campo
+> supportato da 5 h con e senza sonde. Lo scopo è la casa calda all'ora impostata e la
+> libreria deve funzionare senza sonde (§0).
+
 - **Senza sonde**: criteri rispettati per `1/k` ≥ 5 h; tra 4 e 5 h la regolazione regge
   con parametri approssimati (+20 %).
-- **Con le sonde di mandata e ritorno**: criteri rispettati per `1/k` ≥ 3 h.
+- **Con le sonde di mandata e ritorno**: criteri rispettati per `1/k` ≥ 5 h, come senza.
+  Fra 3 e 5 h `1/k` e `τ_rad` sono molto più precisi che senza sonde, ma l'arrivo massimo
+  supera 0,6 °C: le sonde rendono la regolazione più robusta, non allargano il campo.
 - **Sotto questi valori il collo di bottiglia è `L`.** Senza sonde il ritardo si stima dal
   percorso "ombra" della temperatura della stanza, che usa `k` e `τ_rad`: viene appreso
   1–3 min troppo alto. In una stanza che si riaccende ogni 15–20 min quell'errore pesa: il
@@ -1635,7 +1682,7 @@ nella casa di riferimento.
 - Il limite di 2 h di §18.8 resta: sotto, nessuno dei metodi è affidabile.
 
 Le scansioni sono nei test nativi (`test_sweeps()`), con i criteri come verifiche nel campo
-supportato.
+supportato, su 8 semi (§5.7).
 
 #### Limite inferiore di `1/k`: 2 h (fisso)
 
@@ -1725,7 +1772,10 @@ leggera e il suo tempo di scambio con la parte pesante. Errore all'arrivo medio 
    Dentro il campo supportato i criteri sono rispettati; ai bordi (5 h senza sonde, 3 h
    con) un salto di 5 °C nei giorni più freddi arriva fino a 0,7–0,8 °C in ritardo: il
    modello, ancora un po' ottimista sulle perdite, parte tardi. Questi due casi sono
-   riportati ma non verificati nei test.
+   riportati ma non verificati nei test. Dalla revisione dei criteri (§5.7) le verifiche
+   (18 h, 8 h, 5 h con le sonde) girano su 8 semi: mediana entro i criteri, caso peggiore
+   arrivo massimo ≤ 1,0 °C. Sui 12 semi della prova, 5 h senza sonde ha mediana 0,63 °C di
+   massimo: resta riportato.
 7. **CI su Linux** (fatto, `.github/workflows/native-tests.yml`): job su `ubuntu-latest`.
    - core con g++ `-Wall -Wextra -Wconversion -Wsign-conversion -Werror`, anche con
      `SMART_THERMAL_NO_TEXT`;
