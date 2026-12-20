@@ -32,11 +32,14 @@ static size_t st_bin_finish(smart_thermal_bw* w) {
 }
 
 /** Check header and CRC. @return OK and a reader positioned on the payload. */
-static SMART_THERMAL_Err st_bin_open(const uint8_t* buf, size_t len, uint8_t type, smart_thermal_br* r) {
+/* Formats read: 1 (v0.1) and 2. The format found is returned in *format. */
+static SMART_THERMAL_Err st_bin_open(const uint8_t* buf, size_t len, uint8_t type, smart_thermal_br* r,
+                                     uint8_t* format) {
     if (buf == NULL || len < 6U) return SMART_THERMAL_ERR_ARG;
-    if (buf[0] != 'S' || buf[1] != 'T' || buf[2] != SMART_THERMAL_BIN_FORMAT || buf[3] != type) {
+    if (buf[0] != 'S' || buf[1] != 'T' || buf[2] < 1U || buf[2] > SMART_THERMAL_BIN_FORMAT || buf[3] != type) {
         return SMART_THERMAL_ERR_VERSION;
     }
+    *format = buf[2];
     uint16_t crc = static_cast<uint16_t>(buf[len - 2U] | static_cast<uint16_t>(buf[len - 1U] << 8));
     if (smart_thermal_crc16(0xFFFFU, buf, len - 2U) != crc) return SMART_THERMAL_ERR_CRC;
     r->buf = buf;
@@ -60,6 +63,7 @@ size_t smart_thermal_schedule::export_bin(uint8_t* buf, size_t size) const {
             smart_thermal_bw_u8(&w, static_cast<uint8_t>(_levels[i].name[c]));
         }
         smart_thermal_bw_u16(&w, static_cast<uint16_t>(_levels[i].temp_dc));
+        smart_thermal_bw_u8(&w, _levels[i].flags);
     }
     for (uint8_t d = 0; d < 7U; d++) {
         smart_thermal_bw_u8(&w, _days[d].count);
@@ -73,7 +77,8 @@ size_t smart_thermal_schedule::export_bin(uint8_t* buf, size_t size) const {
 
 SMART_THERMAL_Err smart_thermal_schedule::import_bin(const uint8_t* buf, size_t len) {
     smart_thermal_br r;
-    SMART_THERMAL_Err e = st_bin_open(buf, len, 'P', &r);
+    uint8_t format = 0;
+    SMART_THERMAL_Err e = st_bin_open(buf, len, 'P', &r, &format);  // format 2: + level flags
     if (e != SMART_THERMAL_OK) return e;
     SMART_THERMAL_Program p;
     smart_thermal_program_init(&p);
@@ -85,6 +90,7 @@ SMART_THERMAL_Err smart_thermal_schedule::import_bin(const uint8_t* buf, size_t 
         }
         p.levels[i].name[SMART_THERMAL_NAME_LEN - 1U] = '\0';
         p.levels[i].temp_dc = static_cast<int16_t>(smart_thermal_br_u16(&r));
+        p.levels[i].flags = (format >= 2U) ? smart_thermal_br_u8(&r) : 0U;
     }
     for (uint8_t d = 0; d < 7U; d++) {
         p.days[d].count = smart_thermal_br_u8(&r);
@@ -104,7 +110,7 @@ size_t smart_thermal_room::export_program_bin(uint8_t* buf, size_t size) const {
 }
 
 SMART_THERMAL_Err smart_thermal_room::import_program_bin(const uint8_t* buf, size_t len) {
-    _pred_age_s = 0xFFFFUL;
+    _pred_age_s = static_cast<uint32_t>(0xFFFF);
     _pre_latched = false;
     return _sched.import_bin(buf, len);
 }
@@ -117,9 +123,9 @@ size_t smart_thermal_room::export_model_bin(uint8_t* buf, size_t size) const {
     if (buf == NULL) return 0;
     smart_thermal_bw w = {buf, size, 0, true};
     st_bin_header(&w, 'M');
-    const float* const f[13] = {&_k, &_p, &_tau, &_l_mean, &_l_dev, &_tev, &_hcut,
-                                &_w_k, &_w_p, &_w_tau, &_w_l, &_w_tev, &_w_hcut};
-    for (uint8_t i = 0; i < 13U; i++) smart_thermal_bw_f32(&w, *f[i]);
+    const float* const f[15] = {&_k, &_p, &_tau, &_l_mean, &_l_dev, &_tev, &_hcut,
+                                &_w_k, &_w_p, &_w_tau, &_w_l, &_w_tev, &_w_hcut, &_tf_reg, &_tr_reg};
+    for (uint8_t i = 0; i < 15U; i++) smart_thermal_bw_f32(&w, *f[i]);
     for (uint8_t i = 0; i < SMART_THERMAL_PROFILE_SLOTS; i++) {
         smart_thermal_bw_u8(&w, static_cast<uint8_t>(_profile[i]));
     }
@@ -128,10 +134,14 @@ size_t smart_thermal_room::export_model_bin(uint8_t* buf, size_t size) const {
 
 SMART_THERMAL_Err smart_thermal_room::import_model_bin(const uint8_t* buf, size_t len) {
     smart_thermal_br r;
-    SMART_THERMAL_Err e = st_bin_open(buf, len, 'M', &r);
+    uint8_t format = 0;
+    SMART_THERMAL_Err e = st_bin_open(buf, len, 'M', &r, &format);
     if (e != SMART_THERMAL_OK) return e;
-    float v[13];
-    for (uint8_t i = 0; i < 13U; i++) v[i] = smart_thermal_br_f32(&r);
+    // format 1: 13 floats; format 2: + flow and return at steady state
+    uint8_t nf = (format >= 2U) ? 15U : 13U;
+    float v[15];
+    v[13] = v[14] = NAN;
+    for (uint8_t i = 0; i < nf; i++) v[i] = smart_thermal_br_f32(&r);
     int8_t prof[SMART_THERMAL_PROFILE_SLOTS];
     for (uint8_t i = 0; i < SMART_THERMAL_PROFILE_SLOTS; i++) {
         prof[i] = static_cast<int8_t>(smart_thermal_br_u8(&r));
@@ -141,12 +151,12 @@ SMART_THERMAL_Err smart_thermal_room::import_model_bin(const uint8_t* buf, size_
         if (i != 5U && !smart_thermal_is_valid(v[i])) return SMART_THERMAL_ERR_ARG;  // Tev may be NAN
     }
     // values are taken as they are, only brought inside the plausibility limits
-    float* const f[13] = {&_k, &_p, &_tau, &_l_mean, &_l_dev, &_tev, &_hcut,
-                          &_w_k, &_w_p, &_w_tau, &_w_l, &_w_tev, &_w_hcut};
-    for (uint8_t i = 0; i < 13U; i++) *f[i] = v[i];
+    float* const f[15] = {&_k, &_p, &_tau, &_l_mean, &_l_dev, &_tev, &_hcut,
+                          &_w_k, &_w_p, &_w_tau, &_w_l, &_w_tev, &_w_hcut, &_tf_reg, &_tr_reg};
+    for (uint8_t i = 0; i < 15U; i++) *f[i] = v[i];  // regime NAN = unknown (format 1)
     memcpy(_profile, prof, sizeof(_profile));
     clamp_model();
     abort_learning();
-    _pred_age_s = 0xFFFFUL;
+    _pred_age_s = static_cast<uint32_t>(0xFFFF);
     return SMART_THERMAL_OK;
 }

@@ -3,6 +3,7 @@
  * @brief Text format of the weekly program (parse_line / print_program).
  *
  *   L <name> <temp>                    create or modify a level, e.g. "L Comfort 21.0"
+ *   L <name> <temp> nopre              ... never preheated (design §18.6)
  *   D <days> hh:mm=<level> ...         replace the listed days, e.g.
  *                                      "D Mon-Fri 06:00=Comfort 08:30=Eco 22:30=Night"
  *   D <days> -                         clear the listed days
@@ -174,6 +175,12 @@ SMART_THERMAL_Err smart_thermal_schedule::parse_line(const char* line, uint8_t* 
         float t = 0.0f;
         if (!st_parse_temp(&p, &t)) ST_FAIL(SMART_THERMAL_ERR_SYNTAX, temp_at);
         p = st_skip_spaces(p);
+        uint8_t flags = 0;
+        if (st_up(p[0]) == 'N' && st_up(p[1]) == 'O' && st_up(p[2]) == 'P' && st_up(p[3]) == 'R' &&
+            st_up(p[4]) == 'E' && (p[5] == '\0' || p[5] == ' ' || p[5] == '\t' || p[5] == '#')) {
+            flags = SMART_THERMAL_LEVEL_NOPRE;  // never preheated (design §18.6)
+            p = st_skip_spaces(p + 5);
+        }
         if (*p != '\0' && *p != '#') ST_FAIL(SMART_THERMAL_ERR_SYNTAX, p);
         if (t < SMART_THERMAL_TEMP_MIN_C || t > SMART_THERMAL_TEMP_MAX_C) {
             ST_FAIL(SMART_THERMAL_ERR_TEMP_RANGE, temp_at);
@@ -183,10 +190,13 @@ SMART_THERMAL_Err smart_thermal_schedule::parse_line(const char* line, uint8_t* 
             if (!set_level(static_cast<uint8_t>(idx), NULL, t)) {
                 ST_FAIL(SMART_THERMAL_ERR_TEMP_RANGE, temp_at);
             }
+            set_level_flags(static_cast<uint8_t>(idx), flags);
             return SMART_THERMAL_OK;
         }
         if (_level_count >= SMART_THERMAL_MAX_LEVELS) ST_FAIL(SMART_THERMAL_ERR_COUNT, name_at);
-        if (add_level(name, t) < 0) ST_FAIL(SMART_THERMAL_ERR_LEVEL, name_at);
+        idx = add_level(name, t);
+        if (idx < 0) ST_FAIL(SMART_THERMAL_ERR_LEVEL, name_at);
+        set_level_flags(static_cast<uint8_t>(idx), flags);
         return SMART_THERMAL_OK;
     }
 
@@ -335,6 +345,7 @@ void smart_thermal_schedule::print_program(SMART_THERMAL_WriteFn write) const {
         st_append(buf, sizeof(buf), &len, _levels[i].name);
         st_append(buf, sizeof(buf), &len, " ");
         st_append_dc(buf, sizeof(buf), &len, _levels[i].temp_dc);
+        if ((_levels[i].flags & SMART_THERMAL_LEVEL_NOPRE) != 0U) st_append(buf, sizeof(buf), &len, " nopre");
         write(buf);
     }
 

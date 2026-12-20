@@ -70,6 +70,8 @@ void smart_thermal_room::print_model(SMART_THERMAL_WriteFn write) const {
     st_put_kv(buf, sizeof(buf), &len, "Ld", _l_dev, 2);
     st_put_kv(buf, sizeof(buf), &len, "Tev", _tev, 2);
     st_put_kv(buf, sizeof(buf), &len, "hc", _hcut, 3);
+    st_put_kv(buf, sizeof(buf), &len, "Tf", _tf_reg, 1);
+    st_put_kv(buf, sizeof(buf), &len, "Tr", _tr_reg, 1);
     write(buf);
 
     len = 0;
@@ -127,19 +129,19 @@ SMART_THERMAL_Err smart_thermal_room::parse_model_line(const char* line, uint8_t
             i++;
         }
         memcpy(_profile, prof, sizeof(prof));
-        _pred_age_s = 0xFFFFUL;
+        _pred_age_s = static_cast<uint32_t>(0xFFFF);
         return SMART_THERMAL_OK;
     }
 
     if (cmd != 'M' && cmd != 'W') ST_FAIL(SMART_THERMAL_ERR_SYNTAX, p - 1);
 
-    // M: Th P tau L Ld Tev hc     W: k P tau L Tev hc
-    static const char* const M_KEYS[7] = {"Th", "P", "tau", "L", "Ld", "Tev", "hc"};
+    // M: Th P tau L Ld Tev hc Tf Tr     W: k P tau L Tev hc
+    static const char* const M_KEYS[9] = {"Th", "P", "tau", "L", "Ld", "Tev", "hc", "Tf", "Tr"};
     static const char* const W_KEYS[6] = {"k", "P", "tau", "L", "Tev", "hc"};
     const char* const* keys = (cmd == 'M') ? M_KEYS : W_KEYS;
-    uint8_t nkeys = (cmd == 'M') ? 7U : 6U;
-    float val[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    bool set[7] = {false, false, false, false, false, false, false};
+    uint8_t nkeys = (cmd == 'M') ? 9U : 6U;
+    float val[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    bool set[9] = {false, false, false, false, false, false, false, false, false};
 
     while (true) {
         while (st_space(*p)) p++;
@@ -162,20 +164,22 @@ SMART_THERMAL_Err smart_thermal_room::parse_model_line(const char* line, uint8_t
         if (!smart_thermal_parse_float(&p, &v) || (*p != '\0' && !st_space(*p))) {
             ST_FAIL(SMART_THERMAL_ERR_SYNTAX, at);
         }
-        bool nan_ok = (cmd == 'M' && idx == 5);  // Tev may be unknown
+        bool nan_ok = (cmd == 'M' && (idx == 5 || idx >= 7));  // Tev, Tf, Tr may be unknown
         if (!smart_thermal_is_valid(v) && !nan_ok) ST_FAIL(SMART_THERMAL_ERR_SYNTAX, at);
         val[idx] = v;
         set[idx] = true;
     }
 
     if (cmd == 'M') {
-        if (set[0]) _k = (val[0] > 0.0f) ? 1.0f / val[0] : 1.0f / 3.0f;
+        if (set[0]) _k = (val[0] > 0.0f) ? 1.0f / val[0] : 1.0f / SMART_THERMAL_HOUSE_TAU_MIN_H;
         if (set[1]) _p = val[1];
         if (set[2]) _tau = val[2];
         if (set[3]) _l_mean = val[3];
         if (set[4]) _l_dev = val[4];
         if (set[5]) _tev = val[5];
         if (set[6]) _hcut = val[6];
+        if (set[7]) _tf_reg = val[7];
+        if (set[8]) _tr_reg = val[8];
     } else {
         if (set[0]) _w_k = val[0];
         if (set[1]) _w_p = val[1];
@@ -186,7 +190,7 @@ SMART_THERMAL_Err smart_thermal_room::parse_model_line(const char* line, uint8_t
     }
     clamp_model();
     abort_learning();
-    _pred_age_s = 0xFFFFUL;
+    _pred_age_s = static_cast<uint32_t>(0xFFFF);
     return SMART_THERMAL_OK;
 #undef ST_FAIL
 }

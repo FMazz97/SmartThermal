@@ -23,7 +23,7 @@ static const float ST_Q_MAX = 15.0f;
 
 bool smart_thermal_room::ext_fresh() const {
     return _ext_seen &&
-           _ext_age_s <= static_cast<uint32_t>(_cfg.ext_stale_min) * 60UL;
+           _ext_age_s <= static_cast<uint32_t>(_cfg.ext_stale_min) * static_cast<uint32_t>(60);
 }
 
 bool smart_thermal_room::empty_night() const {
@@ -35,7 +35,7 @@ bool smart_thermal_room::empty_night() const {
 }
 
 float smart_thermal_room::phi(float t) const {
-    float tf = smart_thermal_is_valid(_t_flow_live) ? _t_flow_live : _cfg.t_flow_c;
+    float tf = water_ref_c();
     if (tf < 30.0f) return 1.0f;
     float d = tf - t;
     if (d < 1.0f) d = 1.0f;
@@ -65,7 +65,7 @@ float smart_thermal_room::q_base(uint16_t off_min) const {
     if (!_local_ok || _vac_on || _ovr_type == SMART_THERMAL_OVERRIDE_AWAY) return 0.0f;
     if (!workday_at(off_min)) return 0.0f;
     uint32_t m = static_cast<uint32_t>(_mod) + off_min;
-    uint8_t hour = static_cast<uint8_t>((m / 60UL) % 24UL);
+    uint8_t hour = static_cast<uint8_t>((m / static_cast<uint32_t>(60)) % static_cast<uint32_t>(24));
     return static_cast<float>(_profile[hour]) * 0.05f * _cfg.gain_profile_weight;
 }
 
@@ -79,6 +79,27 @@ float smart_thermal_room::q_learn_prior() const {
 /* Observer                                                                   */
 /* ------------------------------------------------------------------------- */
 
+/* Second measurement of the observer (design §18.4): the radiator charge from the water,
+ * H = [0 1 0]. Sequential scalar update after the room temperature. */
+void smart_thermal_room::kf_measure_h(float h_meas) {
+    static const float R_H = 0.0064f;  // (0.08)^2: manifold vs radiators, arithmetic mean
+    float s = _c11 + R_H;
+    float k0 = _c01 / s;
+    float k1 = _c11 / s;
+    float k2 = _c12 / s;
+    float y = h_meas - _xh;
+    _xt += k0 * y;
+    _xh = smart_thermal_clampf(_xh + k1 * y, 0.0f, 1.0f);
+    _xq = smart_thermal_clampf(_xq + k2 * y, ST_Q_MIN, ST_Q_MAX);
+    float c01 = _c01, c11 = _c11, c12 = _c12;
+    _c00 -= k0 * c01;
+    _c01 -= k0 * c11;
+    _c02 -= k0 * c12;
+    _c11 -= k1 * c11;
+    _c12 -= k1 * c12;
+    _c22 -= k2 * c12;
+}
+
 void smart_thermal_room::kf_init(float t) {
     _xt = t;
     _xh = (_cmd != 0U) ? 0.5f : 0.0f;
@@ -90,6 +111,8 @@ void smart_thermal_room::kf_init(float t) {
     _c01 = 0.0f;
     _c02 = 0.0f;
     _c12 = 0.0f;
+    for (uint8_t i = 0; i < EV_N; i++) _evh[i] = _xh;
+    _evh_s = 0;
     _kf_ok = true;
 }
 

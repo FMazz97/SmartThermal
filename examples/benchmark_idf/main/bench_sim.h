@@ -26,6 +26,8 @@
 #include <stdint.h>
 #include <string.h>
 
+/* 28 + 2 days: about 30 minutes on a Mega. A quick run (about 12 minutes, the open window
+ * of day 9 included): -DBENCH_DAYS=10 -DBENCH_STRESS_DAYS=1. */
 #ifndef BENCH_DAYS
 #define BENCH_DAYS 28
 #endif

@@ -37,10 +37,10 @@ uint16_t smart_thermal_crc16_f32(uint16_t crc, float v) {
     uint32_t bits = 0;
     memcpy(&bits, &v, sizeof(bits));
     uint8_t b[4];
-    b[0] = static_cast<uint8_t>(bits & 0xFFUL);
-    b[1] = static_cast<uint8_t>((bits >> 8) & 0xFFUL);
-    b[2] = static_cast<uint8_t>((bits >> 16) & 0xFFUL);
-    b[3] = static_cast<uint8_t>((bits >> 24) & 0xFFUL);
+    b[0] = static_cast<uint8_t>(bits & static_cast<uint32_t>(0xFF));
+    b[1] = static_cast<uint8_t>((bits >> 8) & static_cast<uint32_t>(0xFF));
+    b[2] = static_cast<uint8_t>((bits >> 16) & static_cast<uint32_t>(0xFF));
+    b[3] = static_cast<uint8_t>((bits >> 24) & static_cast<uint32_t>(0xFF));
     return smart_thermal_crc16(crc, b, 4);
 }
 
@@ -55,6 +55,7 @@ uint16_t smart_thermal_program_crc(const SMART_THERMAL_Program* p) {
         crc = smart_thermal_crc16(crc, reinterpret_cast<const uint8_t*>(p->levels[i].name),
                                   SMART_THERMAL_NAME_LEN);
         crc = smart_thermal_crc16_u16(crc, static_cast<uint16_t>(p->levels[i].temp_dc));
+        crc = smart_thermal_crc16_u8(crc, p->levels[i].flags);
     }
     for (uint8_t d = 0; d < 7; d++) {
         uint8_t c = p->days[d].count;
@@ -98,8 +99,8 @@ size_t smart_thermal_fmt_float(char* buf, size_t size, float v, uint8_t decimals
         tmp[n++] = 'n';
     } else {
         if (decimals > 5U) decimals = 5U;
-        uint32_t scale = 1UL;
-        for (uint8_t i = 0; i < decimals; i++) scale *= 10UL;
+        uint32_t scale = static_cast<uint32_t>(1);
+        for (uint8_t i = 0; i < decimals; i++) scale *= static_cast<uint32_t>(10);
         bool neg = v < 0.0f;
         float a = neg ? -v : v;
         uint32_t x = static_cast<uint32_t>(a * static_cast<float>(scale) + 0.5f);
@@ -108,15 +109,15 @@ size_t smart_thermal_fmt_float(char* buf, size_t size, float v, uint8_t decimals
         char rev[20];
         uint8_t r = 0;
         for (uint8_t i = 0; i < decimals; i++) {
-            rev[r++] = static_cast<char>('0' + (fp % 10UL));
-            fp /= 10UL;
+            rev[r++] = static_cast<char>('0' + (fp % static_cast<uint32_t>(10)));
+            fp /= static_cast<uint32_t>(10);
         }
         if (decimals > 0U) rev[r++] = '.';
         do {
-            rev[r++] = static_cast<char>('0' + (ip % 10UL));
-            ip /= 10UL;
-        } while (ip > 0UL && r < 18U);
-        if (neg && x > 0UL) rev[r++] = '-';
+            rev[r++] = static_cast<char>('0' + (ip % static_cast<uint32_t>(10)));
+            ip /= static_cast<uint32_t>(10);
+        } while (ip > 0U && r < 18U);
+        if (neg && x > 0U) rev[r++] = '-';
         while (r > 0U) tmp[n++] = rev[--r];
     }
     size_t len = (n < size - 1U) ? n : size - 1U;
@@ -147,8 +148,8 @@ bool smart_thermal_parse_float(const char** pp, float* out) {
     uint8_t digits = 0;
     while (*p >= '0' && *p <= '9') {
         if (digits < 9U) {
-            mant = mant * 10UL + static_cast<uint32_t>(*p - '0');
-            if (mant != 0UL) digits++;
+            mant = mant * static_cast<uint32_t>(10) + static_cast<uint32_t>(*p - '0');
+            if (mant != 0U) digits++;
         } else {
             exp10++;
         }
@@ -159,8 +160,8 @@ bool smart_thermal_parse_float(const char** pp, float* out) {
         if (*p < '0' || *p > '9') return false;
         while (*p >= '0' && *p <= '9') {
             if (digits < 9U) {
-                mant = mant * 10UL + static_cast<uint32_t>(*p - '0');
-                if (mant != 0UL) digits++;
+                mant = mant * static_cast<uint32_t>(10) + static_cast<uint32_t>(*p - '0');
+                if (mant != 0U) digits++;
                 exp10--;
             }
             p++;
@@ -196,7 +197,7 @@ void smart_thermal_bw_u16(smart_thermal_bw* w, uint16_t v) {
 void smart_thermal_bw_f32(smart_thermal_bw* w, float v) {
     uint32_t bits = 0;
     memcpy(&bits, &v, sizeof(bits));
-    smart_thermal_bw_u16(w, static_cast<uint16_t>(bits & 0xFFFFUL));
+    smart_thermal_bw_u16(w, static_cast<uint16_t>(bits & static_cast<uint32_t>(0xFFFF)));
     smart_thermal_bw_u16(w, static_cast<uint16_t>(bits >> 16));
 }
 

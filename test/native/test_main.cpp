@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "smart_thermal_room.h"
+#include "smart_thermal_util.h"
 
 static int g_fail = 0;
 static int g_checks = 0;
@@ -122,7 +123,32 @@ struct house {
     float on_elapsed_min;
     int   cmd;
     float window_k;         // extra loss while a window is open
+    /* optional second node (walls, furniture): two time constants */
+    bool  two_node;
+    float m;                // mass temperature
+    float k_am;             // air -> mass exchange, seen by the air (1/h)
+    float k_ma;             // the same exchange seen by the mass (1/h)
+    float k_me;             // mass -> outdoor (1/h)
+    /* optional domestic hot water priority in the middle of an ON period */
+    bool  dhw_mid;
+    float dhw_left_min;     // minutes of the current interruption
+    /* optional flow/return probes at the manifold */
+    float probe;            // stagnant water temperature at the probes (pump stopped)
+    float flow, ret;        // last probe readings
 };
+
+static void house_init(house* hs, float k, float p, float tau, float t0) {
+    memset(hs, 0, sizeof(*hs));
+    hs->k = k;
+    hs->p = p;
+    hs->tau = tau;
+    hs->t = t0;
+    hs->m = t0;
+    hs->delay_min = 3.0f;
+    hs->probe = t0;
+    hs->flow = t0;
+    hs->ret = t0;
+}
 
 static uint32_t g_rng = 12345;
 static float frand() {
@@ -143,6 +169,9 @@ static float internal_gain(int dow, int minute, int day) {
     return 0.0f;
 }
 
+static const float SIM_FLOW_C = 60.0f;   // boiler flow while heating the radiators
+static const float SIM_WATER_REG = 55.0f; // mean radiator water at steady state (return 50)
+
 static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
     if (cmd && !hs->cmd) {
         hs->on_elapsed_min = 0.0f;
@@ -150,21 +179,58 @@ static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
     }
     hs->cmd = cmd;
     if (cmd) hs->on_elapsed_min += dt_min;
-    float u = (cmd && hs->on_elapsed_min >= hs->delay_min) ? 1.0f : 0.0f;
+    bool firing = cmd && hs->on_elapsed_min >= hs->delay_min;
+    if (hs->dhw_mid && firing) {
+        // the boiler serves hot water for a while: no heat into the circuit
+        if (hs->dhw_left_min <= 0.0f && frand() < 0.004f * dt_min) hs->dhw_left_min = 8.0f;
+        if (hs->dhw_left_min > 0.0f) {
+            hs->dhw_left_min -= dt_min;
+            firing = false;
+        }
+    }
+    float u = firing ? 1.0f : 0.0f;
     float a = expf(-dt_min / hs->tau);
     float h1 = u + (hs->h - u) * a;
     float hav = 0.5f * (hs->h + h1);
-    float phi = powf((60.0f - hs->t) / 40.0f, 1.3f);
-    hs->t += dt_min / 60.0f * (-(hs->k + hs->window_k) * (hs->t - te) + hs->p * hav * phi + q);
+    float phi = powf((SIM_FLOW_C - hs->t) / 40.0f, 1.3f);
+    float heat = hs->p * hav * phi;
+    if (hs->two_node) {
+        float dt = -hs->k_am * (hs->t - hs->m) - (hs->k + hs->window_k) * (hs->t - te) + heat + q;
+        float dm = hs->k_ma * (hs->t - hs->m) - hs->k_me * (hs->m - te);
+        hs->t += dt_min / 60.0f * dt;
+        hs->m += dt_min / 60.0f * dm;
+    } else {
+        hs->t += dt_min / 60.0f * (-(hs->k + hs->window_k) * (hs->t - te) + heat + q);
+    }
     hs->h = h1;
+
+    // probes at the manifold: mean radiator water from the charge (EN 442 inverted)
+    float hw = (hs->h > 0.0f) ? powf(hs->h, 1.0f / 1.3f) : 0.0f;
+    float tw = hs->t + (SIM_WATER_REG - hs->t) * hw;
+    if (cmd) {
+        // pump running: hot flow while firing, return from the radiators
+        hs->flow = firing ? SIM_FLOW_C : tw + 0.5f;
+        float r = firing ? 2.0f * tw - SIM_FLOW_C : tw - 0.5f;
+        hs->ret = (r > hs->t) ? r : hs->t;
+        hs->probe = 0.5f * (hs->flow + hs->ret);
+    } else {
+        // pump stopped: still water at the probes, cooling toward the boiler room (25 C)
+        hs->probe = 25.0f + (hs->probe - 25.0f) * expf(-dt_min / 40.0f);
+        hs->flow = hs->probe + 0.3f;
+        hs->ret = hs->probe - 0.3f;
+    }
 }
 
 struct metrics {
     float arr_err_sum;
+    float arr_err_signed;
     int   arr_n;
     float arr_err_max;
     float over_max;
     int   cycles;
+    int   false_win_min;      // window reported open while it was closed
+    int   win_after_restart;  // ... of which in the 2 hours after a reboot
+    int   anom_min;           // minutes with anomaly or learning hold
 };
 
 static const char* PROGRAM[] = {
@@ -175,27 +241,61 @@ static const char* PROGRAM[] = {
     "D Sat-Sun 08:00=Comfort 23:00=Night",
 };
 
+/* optional scenario settings; NULL = the reference house of v0.1 */
+struct sim_opts {
+    float k, p, tau;          // true house (single node: k = losses to outdoor)
+    bool  two_node;           // air + mass, see house
+    float k_am, k_ma, k_me;
+    bool  probes;             // flow/return probes given to the library
+    bool  dhw_mid;            // DHW priority in the middle of ON periods
+    int   restart_day;        // reboot of the controller (model and program restored), -1 = none
+    int   restart_min;        // minute of day of the reboot
+    bool  window_off;         // window detection disabled (diagnosis)
+    float init_house_tau_h;   // > 0: initial 1/k given to the library (diagnosis)
+    const char* model_lines[3];  // model text lines applied after begin() (diagnosis)
+    const char* const* program;  // other program (same switch times as PROGRAM), NULL = PROGRAM
+    unsigned program_n;
+    float comfort_c;             // comfort temperature of that program (arrival target - 0.5)
+};
+
 static void run_house(const char* title, int days, bool use_ext, float ext_base, bool window_event,
                       int report_from_day, metrics* m, smart_thermal_room* room_out, int vac_from = -1,
-                      int vac_to = -1) {
-    printf("[%s]\n", title);
+                      int vac_to = -1, const sim_opts* o = NULL) {
+    bool quiet = (title == NULL);
+    if (!quiet) printf("[%s]\n", title);
     smart_thermal_room room;
     SMART_THERMAL_Config cfg;
     smart_thermal_default_config(&cfg);
     cfg.t_flow_c = 60.0f;
+    if (o != NULL && o->window_off) cfg.window_enable = 0;
+    if (o != NULL && o->init_house_tau_h > 0.0f) cfg.init_house_tau_h = o->init_house_tau_h;
     room.begin(&cfg);
-    for (unsigned i = 0; i < sizeof(PROGRAM) / sizeof(PROGRAM[0]); i++) room.parse_line(PROGRAM[i], NULL);
+    if (o != NULL && o->program != NULL) {
+        for (unsigned i = 0; i < o->program_n; i++) room.parse_line(o->program[i], NULL);
+    } else {
+        for (unsigned i = 0; i < sizeof(PROGRAM) / sizeof(PROGRAM[0]); i++) room.parse_line(PROGRAM[i], NULL);
+    }
+    float comfort = (o != NULL && o->comfort_c > 0.0f) ? o->comfort_c : 21.0f;
+    for (unsigned i = 0; o != NULL && i < 3; i++) {
+        if (o->model_lines[i] != NULL) room.parse_line(o->model_lines[i], NULL);
+    }
 
     house hs;
-    hs.k = 1.0f / 18.0f;
-    hs.p = 3.2f;
-    hs.tau = 35.0f;
-    hs.t = 18.0f;
-    hs.h = 0.0f;
-    hs.delay_min = 3.0f;
-    hs.on_elapsed_min = 0.0f;
-    hs.cmd = 0;
-    hs.window_k = 0.0f;
+    if (o == NULL) {
+        house_init(&hs, 1.0f / 18.0f, 3.2f, 35.0f, 18.0f);
+    } else {
+        g_rng = 12345;  // each v0.2 scenario starts from the same random sequence
+        house_init(&hs, o->k, o->p, o->tau, 18.0f);
+        hs.two_node = o->two_node;
+        hs.k_am = o->k_am;
+        hs.k_ma = o->k_ma;
+        hs.k_me = o->k_me;
+        hs.dhw_mid = o->dhw_mid;
+    }
+    int false_win_min = 0;
+    int win_after_restart = 0;
+    int since_real_win = 100000;
+    int anomaly_min = 0;
 
     memset(m, 0, sizeof(*m));
     uint32_t mono0 = 1700000000u;
@@ -235,23 +335,49 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         tm.minute_of_day = static_cast<uint16_t>(mod);
         tm.flags = SMART_THERMAL_TIME_MONO_OK | SMART_THERMAL_TIME_LOCAL_OK;
         SMART_THERMAL_Inputs in = smart_thermal_make_inputs(tm, meas, use_ext ? te : NAN);
+        if (o != NULL && o->probes) {
+            in.t_flow = hs.flow;
+            in.t_return = hs.ret;
+        }
+        if (o != NULL && day == o->restart_day && mod == o->restart_min) {
+            // reboot: a new object, model and program restored from the portable export
+            uint8_t mb[SMART_THERMAL_MODEL_BIN_SIZE];
+            uint8_t pb[SMART_THERMAL_PROGRAM_BIN_MAX];
+            size_t lm = room.export_model_bin(mb, sizeof(mb));
+            size_t lp = room.export_program_bin(pb, sizeof(pb));
+            smart_thermal_room fresh;
+            fresh.begin(&cfg);
+            CHECK(fresh.import_model_bin(mb, lm) == SMART_THERMAL_OK, "restart model");
+            CHECK(fresh.import_program_bin(pb, lp) == SMART_THERMAL_OK, "restart program");
+            room = fresh;
+            printf("  restart day %d %02d:%02d (T %.2f, radiators h %.2f)\n", day, mod / 60, mod % 60, hs.t, hs.h);
+        }
         out = room.update(in);
+        since_real_win = (hs.window_k > 0.0f) ? 0 : since_real_win + 1;
+        if (room.is_anomaly()) anomaly_min++;
+        if (room.is_window_open() && since_real_win > 60) {
+            false_win_min++;
+            if (o != NULL && day == o->restart_day && mod >= o->restart_min && mod < o->restart_min + 120) {
+                win_after_restart++;
+            }
+        }
         if (out && !last_out) m->cycles++;
         last_out = out;
 
         if (day >= report_from_day) {
             // arrival at the start of each comfort period (setpoint jumps up)
             bool start = (dow < 5 && (mod == 6 * 60 + 30 || mod == 17 * 60 + 30)) || (dow >= 5 && mod == 8 * 60);
-            if (start && room.get_setpoint() < 20.9f) start = false;  // vacation: no comfort period
+            if (start && room.get_setpoint() < comfort - 0.1f) start = false;  // vacation: no comfort period
             if (start) {
-                float err = hs.t - (21.0f - 0.5f);
+                float err = hs.t - (comfort - 0.5f);
                 if (vac_to >= 0 && day == vac_to && mod == 17 * 60 + 30) {
                     printf("  return from vacation: arrival %.2f (err %+.2f)\n", hs.t, err);
                 }
                 m->arr_err_sum += fabsf(err);
+                m->arr_err_signed += err;
                 m->arr_n++;
                 if (fabsf(err) > m->arr_err_max) m->arr_err_max = fabsf(err);
-                if (fabsf(err) > 0.6f) {
+                if (fabsf(err) > 0.6f && !quiet) {
                     printf("  day %d %02d:%02d arrival %.2f (err %+.2f) Te %.1f\n", day, mod / 60, mod % 60, hs.t,
                            err, te);
                 }
@@ -270,7 +396,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             since_gain_min = (q > 0.0f) ? 0 : since_gain_min + 1;
             if (reached && since_gain_min > 180 && hs.window_k == 0.0f && hs.t - sp > over_this_period) {
                 over_this_period = hs.t - sp;
-                if (over_this_period > 0.5f && over_this_period < 0.52f) {
+                if (over_this_period > 0.5f && over_this_period < 0.52f && !quiet) {
                     printf("  overshoot day %d %02d:%02d T %.2f sp %.1f\n", day, mod / 60, mod % 60, hs.t, sp);
                 }
             }
@@ -279,7 +405,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
                 over_this_period = 0.0f;
             }
         }
-        if (mod == 23 * 60) {
+        if (mod == 23 * 60 && !quiet) {
             printf("  day %2d %s Te %5.1f | 1/k %5.1fh (true %4.1f) P %4.2f (true %4.2f) tau %5.1f (true %4.1f) "
                    "L %4.1f | conf %3u%% mode %u Tev %5.1f\n",
                    day, (dow < 5) ? "wd" : "we", te, room.get_house_time_constant_h(), 1.0f / hs.k,
@@ -292,10 +418,16 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             CHECK(room.get_output() == 0, "heating off with window open");
         }
     }
-    if (m->arr_n > 0) {
-        printf("  arrival |err| mean %.2f max %.2f over %d starts, max overshoot %.2f, cycles %d\n",
-               m->arr_err_sum / m->arr_n, m->arr_err_max, m->arr_n, m->over_max, m->cycles);
+    if (m->arr_n > 0 && !quiet) {
+        printf("  arrival |err| mean %.2f max %.2f (signed mean %+.2f) over %d starts, max overshoot %.2f, cycles %d\n",
+               m->arr_err_sum / m->arr_n, m->arr_err_max, m->arr_err_signed / m->arr_n, m->arr_n, m->over_max,
+               m->cycles);
     }
+    m->false_win_min = false_win_min;
+    m->win_after_restart = win_after_restart;
+    m->anom_min = anomaly_min;
+    if (o != NULL && !quiet) printf("  anomaly or learning hold: %d of %d minutes\n", anomaly_min, days * 1440);
+    if (false_win_min > 0 && !quiet) printf("  false window minutes: %d (after restart: %d)\n", false_win_min, win_after_restart);
     if (room_out != NULL) *room_out = room;
 }
 
@@ -313,6 +445,18 @@ static void test_exports(smart_thermal_room& room) {
     a[10] ^= 0x01;
     CHECK(other.import_model_bin(a, la) == SMART_THERMAL_ERR_CRC, "model bin crc");
     a[10] ^= 0x01;
+    // format 1 (v0.1): no flow/return regime, still read
+    uint8_t f1[SMART_THERMAL_MODEL_BIN_SIZE];
+    memcpy(f1, a, 56);                  // header + 13 floats
+    memcpy(f1 + 56, a + 64, 24);        // profile, without the two regime floats
+    f1[2] = 1;
+    uint16_t c1 = smart_thermal_crc16(0xFFFFU, f1, 80);
+    f1[80] = static_cast<uint8_t>(c1 & 0xFFU);
+    f1[81] = static_cast<uint8_t>(c1 >> 8);
+    smart_thermal_room old;
+    CHECK(old.import_model_bin(f1, 82) == SMART_THERMAL_OK, "model bin format 1 read");
+    CHECK(fabsf(old.get_heating_power() - room.get_heating_power()) < 1e-4f, "format 1 P");
+    CHECK(!smart_thermal_is_valid(old.get_return_regime_c()), "format 1: regime unknown");
     a[2] = 99;
     CHECK(other.import_model_bin(a, la) == SMART_THERMAL_ERR_VERSION, "model bin format");
 
@@ -341,26 +485,22 @@ static void test_exports(smart_thermal_room& room) {
 
     // tolerant import: unknown keys ignored, out of range clamped, missing kept
     CHECK(other3.parse_line("M P=99 future=1 tau=40", &pos) == SMART_THERMAL_OK, "tolerant M");
-    CHECK(fabsf(other3.get_heating_power() - 10.0f) < 0.001f, "P clamped");
+    CHECK(fabsf(other3.get_heating_power() - SMART_THERMAL_POWER_MAX_C_H) < 0.001f, "P clamped");
     CHECK(fabsf(other3.get_radiator_time_constant_min() - 40.0f) < 0.001f, "tau set");
     CHECK(fabsf(other3.get_house_time_constant_h() - room.get_house_time_constant_h()) < 0.01f, "Th kept");
     CHECK(other3.parse_line("M P=abc", &pos) == SMART_THERMAL_ERR_SYNTAX && pos == 4, "syntax pos %u", pos);
-    CHECK(fabsf(other3.get_heating_power() - 10.0f) < 0.001f, "atomic on error");
+    CHECK(fabsf(other3.get_heating_power() - SMART_THERMAL_POWER_MAX_C_H) < 0.001f, "atomic on error");
     CHECK(other3.parse_line("Q 1 2", &pos) == SMART_THERMAL_OK, "short Q");
+    CHECK(other3.parse_line("M Tf=58.5 Tr=nan", &pos) == SMART_THERMAL_OK, "M with regime");
+    CHECK(fabsf(other3.get_flow_regime_c() - 58.5f) < 1e-4f && !smart_thermal_is_valid(other3.get_return_regime_c()),
+          "regime keys");
 }
 
 /* house plant matching the library defaults, for pulse tests */
 static void pulse_run(smart_thermal_room& room, bool sensors, bool boiler_fires, int* on_minutes) {
     house hs;
-    hs.k = 1.0f / 25.0f;
-    hs.p = 2.0f;
-    hs.tau = 25.0f;
-    hs.t = 20.0f;
-    hs.h = 0.0f;
+    house_init(&hs, 1.0f / 25.0f, 2.0f, 25.0f, 20.0f);
     hs.delay_min = 5.0f;
-    hs.on_elapsed_min = 0.0f;
-    hs.cmd = 0;
-    hs.window_k = 0.0f;
     int out = 0;
     *on_minutes = 0;
     SMART_THERMAL_Time tm;
@@ -411,6 +551,14 @@ static void test_pulse() {
     r3.begin(&cfg);
     pulse_run(r3, true, false, &on);
     CHECK(on == 30, "safety timeout 30 min: %d", on);
+
+    // learned return regime (design §18.2): stop at 90 % of the return rise (20 -> 50 C)
+    smart_thermal_room r4;
+    r4.begin(&cfg);
+    r4.parse_line("M Tf=60 Tr=50", NULL);
+    pulse_run(r4, true, true, &on);
+    printf("  return at 90 %% of the regime: %d min\n", on);
+    CHECK(on >= 7 && on <= 10, "pulse on the return regime ~8-9 min: %d", on);
 }
 
 static void test_house() {
@@ -455,6 +603,284 @@ static void test_house() {
     CHECK(m2.arr_n > 0 && m2.arr_err_sum / m2.arr_n < 0.5f, "indoor mean arrival error %.2f",
           m2.arr_err_sum / m2.arr_n);
     CHECK(m2.over_max < 0.8f, "indoor max overshoot %.2f", m2.over_max);
+}
+
+/* v0.2 design (§18.10): scenarios run on the current library first, numbers only.
+ * Thresholds are agreed after the first results. */
+static void report_params(const smart_thermal_room& room) {
+    printf("  learned: 1/k %.2f h, P %.2f, tau %.1f, L %.1f, conf %u%%, mode %u, flow/return regime %.1f/%.1f\n",
+           room.get_house_time_constant_h(), room.get_heating_power(), room.get_radiator_time_constant_min(),
+           room.get_boiler_delay_min(), room.get_model_confidence(), room.get_mode(), room.get_flow_regime_c(),
+           room.get_return_regime_c());
+}
+
+static sim_opts base_opts() {
+    sim_opts o;
+    memset(&o, 0, sizeof(o));
+    o.k = 1.0f / 18.0f;
+    o.p = 3.2f;
+    o.tau = 35.0f;
+    o.restart_day = -1;
+    return o;
+}
+
+static void test_v02_scenarios() {
+    metrics m;
+    smart_thermal_room room;
+
+    // 1. fast room (internal insulation, attic): 1/k 2.5 h, strong radiators, tau 11 min
+    sim_opts f = base_opts();
+    f.k = 1.0f / 2.5f;
+    f.p = 12.0f;
+    f.tau = 11.0f;
+    run_house("v0.2: fast room (1/k 2.5 h, P 12, tau 11)", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &f);
+    report_params(room);
+    f.window_off = true;
+    run_house("v0.2: fast room, window detection off", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &f);
+    report_params(room);
+    f.window_off = false;
+    f.init_house_tau_h = 3.0f;
+    run_house("v0.2: fast room, initial 1/k 3 h", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &f);
+    report_params(room);
+    f.window_off = true;
+    run_house("v0.2: fast room, initial 1/k 3 h, window detection off", 28, true, 6.0f, false, 14, &m, &room, -1,
+              -1, &f);
+    report_params(room);
+
+    // 2. two time constants: light air node on a heavier mass node (3x), sensor reads the air.
+    //    Same overall behaviour as the reference house (1/k ~ 18 h, P ~ 3.2 on the whole room),
+    //    but the air follows the radiators within ~15 min and the mass in hours.
+    sim_opts t = base_opts();
+    t.two_node = true;
+    t.k = 0.05f;      // air -> outdoor
+    t.k_am = 3.0f;    // air <-> mass, air side
+    t.k_ma = 1.0f;    // mass side (mass 3x the air)
+    t.k_me = 0.057f;  // mass -> outdoor
+    t.p = 12.8f;      // on the air node (3.2 x 4)
+    run_house("v0.2: two time constants (air + mass)", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &t);
+    report_params(room);
+
+    // 3. reboot in the middle of the day, during preheat and while coasting
+    sim_opts r = base_opts();
+    r.restart_day = 16;
+    r.restart_min = 6 * 60 + 10;  // preheat for the 06:30 comfort period
+    run_house("v0.2: reboot during preheat (day 16 06:10)", 21, true, 6.0f, false, 14, &m, &room, -1, -1, &r);
+    r.restart_min = 23 * 60;      // night setback just started, radiators warm
+    run_house("v0.2: reboot while coasting (day 16 23:00)", 21, true, 6.0f, false, 14, &m, &room, -1, -1, &r);
+
+    // 4. flow/return probes, DHW priority also in the middle of ON periods
+    sim_opts w = base_opts();
+    w.dhw_mid = true;
+    run_house("v0.2: DHW mid-ON, no probes", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &w);
+    report_params(room);
+    w.probes = true;
+    run_house("v0.2: DHW mid-ON, flow/return probes", 28, true, 6.0f, false, 14, &m, &room, -1, -1, &w);
+    report_params(room);
+}
+
+/* Sweeps of design §18.8 and §18.9.1 (report only for now; the acceptance criteria of
+ * §18.8 become checks once proposal 2 is in). */
+static void sweep_line(const char* name, const metrics& m, const smart_thermal_room& r) {
+    printf("  %-24s arr %.2f/%.2f (%+.2f) over %.2f | 1/k %5.1f P %5.2f tau %4.1f conf %3u%% | win %5d anom %5d\n",
+           name, m.arr_err_sum / m.arr_n, m.arr_err_max, m.arr_err_signed / m.arr_n, m.over_max,
+           r.get_house_time_constant_h(), r.get_heating_power(), r.get_radiator_time_constant_min(),
+           r.get_model_confidence(), m.false_win_min, m.anom_min);
+}
+
+static float sweep_power(float k) {
+    float p = k * 23.0f / 0.75f;
+    return (p > 3.2f) ? p : 3.2f;
+}
+
+/* acceptance criteria of design §18.8 inside the supported range */
+static void sweep_check(const char* name, float true_tau_h, const metrics& m, const smart_thermal_room& r) {
+    float th = r.get_house_time_constant_h();
+    float tau = r.get_radiator_time_constant_min();
+    CHECK(th > 0.75f * true_tau_h && th < 1.25f * true_tau_h, "%s: 1/k %.2f (true %.1f)", name, th, true_tau_h);
+    CHECK(tau > 0.75f * 35.0f && tau < 1.25f * 35.0f, "%s: tau %.1f (true 35)", name, tau);
+    CHECK(m.arr_err_sum / m.arr_n <= 0.25f && m.arr_err_max <= 0.6f, "%s: arrival %.2f/%.2f", name,
+          m.arr_err_sum / m.arr_n, m.arr_err_max);
+    CHECK(m.false_win_min == 0, "%s: false window minutes %d", name, m.false_win_min);
+}
+
+/* Large program steps (15 -> 20 C) in slow and fast rooms (design §18.10) */
+static const char* PROGRAM_STEP[] = {
+    "L Comfort 20.0",
+    "L Low 15.0",
+    "D Mon-Fri 06:30=Comfort 08:30=Low 17:30=Comfort 22:30=Low",
+    "D Sat-Sun 08:00=Comfort 23:00=Low",
+};
+
+static void test_program_step() {
+    metrics m;
+    smart_thermal_room room;
+    char name[64];
+    printf("[program 15 -> 20 C: slow and fast rooms]\n");
+    struct step_case {
+        float tau_h, tau_rad, p;
+        bool probes;
+        bool checked;  // inside the supported range of design §18.8
+    };
+    const step_case cs[] = {
+        // at the edge of the supported range (5 h without probes, 3 h with) a 5 C step on the
+        // coldest days arrives up to ~0.8 C late: reported, not checked (design §18.8)
+        {18.0f, 35.0f, 0.0f, false, true}, {8.0f, 35.0f, 0.0f, false, true}, {5.0f, 35.0f, 0.0f, false, false},
+        {5.0f, 35.0f, 0.0f, true, true},   {3.0f, 35.0f, 0.0f, true, false}, {3.0f, 35.0f, 0.0f, false, false},
+        {2.5f, 11.0f, 12.0f, true, false}, {2.5f, 11.0f, 12.0f, false, false},
+    };
+    for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        sim_opts o = base_opts();
+        o.k = 1.0f / cs[i].tau_h;
+        o.p = (cs[i].p > 0.0f) ? cs[i].p : sweep_power(o.k);
+        o.tau = cs[i].tau_rad;
+        o.probes = cs[i].probes;
+        o.program = PROGRAM_STEP;
+        o.program_n = sizeof(PROGRAM_STEP) / sizeof(PROGRAM_STEP[0]);
+        o.comfort_c = 20.0f;
+        run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+        snprintf(name, sizeof(name), "1/k %4.1f h tau %2.0f%s", cs[i].tau_h, cs[i].tau_rad,
+                 cs[i].probes ? " probes" : "");
+        sweep_line(name, m, room);
+        if (cs[i].checked) {
+            CHECK(m.arr_err_sum / m.arr_n <= 0.25f && m.arr_err_max <= 0.6f, "%s: step arrival %.2f/%.2f", name,
+                  m.arr_err_sum / m.arr_n, m.arr_err_max);
+            CHECK(m.over_max <= 0.5f, "%s: step overshoot %.2f", name, m.over_max);
+            CHECK(m.false_win_min == 0, "%s: step false windows %d", name, m.false_win_min);
+        }
+    }
+}
+
+static void test_sweeps() {
+    metrics m;
+    smart_thermal_room room;
+    char name[64];
+    // radiators sized for the coldest hour of the run (Te ~ -2 C): h 0.75 keeps 21 C
+    printf("[sweep: single node, 1/k decreasing; tau 35, P sized for Te -2 C]\n");
+    const float tk[] = {18.0f, 12.0f, 8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
+    for (unsigned i = 0; i < sizeof(tk) / sizeof(tk[0]); i++) {
+        sim_opts o = base_opts();
+        o.k = 1.0f / tk[i];
+        o.p = sweep_power(o.k);
+        run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+        snprintf(name, sizeof(name), "1/k %4.1f h P %4.1f", tk[i], o.p);
+        sweep_line(name, m, room);
+        if (tk[i] >= 5.0f) sweep_check(name, tk[i], m, room);  // without probes: from 5 h (design §18.8)
+    }
+    printf("[sweep: single node with flow/return probes]\n");
+    const float tkp[] = {8.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
+    for (unsigned i = 0; i < sizeof(tkp) / sizeof(tkp[0]); i++) {
+        sim_opts o = base_opts();
+        o.k = 1.0f / tkp[i];
+        o.p = sweep_power(o.k);
+        o.probes = true;
+        run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+        snprintf(name, sizeof(name), "1/k %4.1f h probes", tkp[i]);
+        sweep_line(name, m, room);
+        if (tkp[i] >= 3.0f) sweep_check(name, tkp[i], m, room);  // with probes: from 3 h
+        printf("    L %.1f, regime %.1f/%.1f\n", room.get_boiler_delay_min(), room.get_flow_regime_c(),
+               room.get_return_regime_c());
+    }
+    printf("[sweep: two nodes, overall 1/k 18 h, P 3.2; light share and exchange time]\n");
+    const float as[] = {0.5f, 0.25f, 0.1f};
+    const float tcs[] = {120.0f, 60.0f, 20.0f, 10.0f};
+    for (unsigned i = 0; i < 3; i++) {
+        for (unsigned j = 0; j < 4; j++) {
+            float a = as[i];
+            sim_opts o = base_opts();
+            float g = 1.0f / 18.0f;
+            o.two_node = true;
+            o.k_am = 60.0f / tcs[j];
+            o.k_ma = o.k_am * a / (1.0f - a);
+            o.k = 0.3f * g / a;
+            o.k_me = 0.7f * g / (1.0f - a);
+            o.p = 3.2f / a;
+            run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+            snprintf(name, sizeof(name), "light %2.0f%% exch %3.0f min", a * 100.0f, tcs[j]);
+            sweep_line(name, m, room);
+        }
+    }
+}
+
+/* Levels never preheated (design §18.6) */
+static int nopre_run(bool nopre, int* first_on_min, int* announced) {
+    smart_thermal_room room;
+    SMART_THERMAL_Config cfg;
+    smart_thermal_default_config(&cfg);
+    cfg.t_flow_c = 60.0f;
+    room.begin(&cfg);
+    room.parse_line(nopre ? "L Rientro 20 nopre" : "L Rientro 20", NULL);
+    room.parse_line("L Low 16", NULL);
+    room.parse_line("D All 00:00=Low 18:00=Rientro 22:00=Low", NULL);
+    room.parse_line("M Th=18 P=3.2 tau=35 L=3 Ld=1", NULL);  // trusted model: full mode
+    room.parse_line("W k=80 P=60 tau=100 L=100", NULL);
+    house hs;
+    house_init(&hs, 1.0f / 18.0f, 3.2f, 35.0f, 16.5f);
+    int out = 0;
+    *first_on_min = -1;
+    *announced = -1;
+    SMART_THERMAL_Time tm;
+    tm.dow = SMART_THERMAL_WED;
+    tm.flags = SMART_THERMAL_TIME_MONO_OK | SMART_THERMAL_TIME_LOCAL_OK;
+    for (int m = 12 * 60; m < 19 * 60; m++) {
+        tm.mono_s = 100000u + static_cast<uint32_t>(m) * 60u;
+        tm.minute_of_day = static_cast<uint16_t>(m);
+        for (int s = 0; s < 6; s++) house_step(&hs, out, 5.0f, 0.0f, 1.0f / 6.0f);
+        out = room.update(smart_thermal_make_inputs(tm, floorf(hs.t / 0.0625f + 0.5f) * 0.0625f, 5.0f));
+        // first minute of preheat (regulation on the 16 C level does not count)
+        if (*first_on_min < 0 && room.get_state() == SMART_THERMAL_STATE_PREHEAT) *first_on_min = m;
+        if (m == 17 * 60) *announced = room.get_preheat_start_in_min();
+    }
+    return out;
+}
+
+static void test_nopre() {
+    printf("[levels without preheat]\n");
+    smart_thermal_room room;
+    uint8_t pos = 0;
+    CHECK(room.parse_line("L Rientro 17.5 nopre", &pos) == SMART_THERMAL_OK, "nopre parse");
+    CHECK(room.parse_line("L Comfort 21", &pos) == SMART_THERMAL_OK, "level");
+    CHECK(room.get_level_flags(0) == SMART_THERMAL_LEVEL_NOPRE && room.get_level_flags(1) == 0, "flags");
+    CHECK(room.parse_line("L Eco 17 nopreX", &pos) == SMART_THERMAL_ERR_SYNTAX, "nopre syntax");
+    room.parse_line("D All 06:00=Comfort 16:50=Rientro 22:00=Comfort", NULL);
+    g_print[0] = '\0';
+    room.print_program(collect);
+    CHECK(strstr(g_print, "L Rientro 17.5 nopre") != NULL && strstr(g_print, "L Comfort 21.0\n") != NULL,
+          "nopre printed");
+    // binary round trip (format 2) and format 1 (no flags byte) still read
+    uint8_t pb[SMART_THERMAL_PROGRAM_BIN_MAX];
+    size_t lp = room.export_program_bin(pb, sizeof(pb));
+    smart_thermal_room r2;
+    CHECK(r2.import_program_bin(pb, lp) == SMART_THERMAL_OK && r2.get_level_flags(0) == SMART_THERMAL_LEVEL_NOPRE,
+          "nopre binary");
+    uint8_t f1[SMART_THERMAL_PROGRAM_BIN_MAX];
+    size_t n1 = 0;
+    for (size_t i = 0; i < 5; i++) f1[n1++] = pb[i];  // header + level count
+    size_t at = 5;
+    for (uint8_t l = 0; l < pb[4]; l++) {               // name, temp; drop the flags byte
+        for (size_t i = 0; i < SMART_THERMAL_NAME_LEN + 2U; i++) f1[n1++] = pb[at++];
+        at++;
+    }
+    while (at < lp - 2U) f1[n1++] = pb[at++];
+    f1[2] = 1;
+    uint16_t c1 = smart_thermal_crc16(0xFFFFU, f1, n1);
+    f1[n1++] = static_cast<uint8_t>(c1 & 0xFFU);
+    f1[n1++] = static_cast<uint8_t>(c1 >> 8);
+    smart_thermal_room r3;
+    CHECK(r3.import_program_bin(f1, n1) == SMART_THERMAL_OK && r3.get_level_flags(0) == 0U &&
+              fabsf(r3.get_setpoint_at(SMART_THERMAL_MON, 17 * 60) - 17.5f) < 0.01f,
+          "program format 1 read");
+    CHECK(room.parse_line("L Rientro 17.5", &pos) == SMART_THERMAL_OK && room.get_level_flags(0) == 0U,
+          "a full L line clears the flag");
+
+    // behaviour: 16 -> 20 C at 18:00
+    int on_pre = 0, ann_pre = 0, on_nopre = 0, ann_nopre = 0;
+    nopre_run(false, &on_pre, &ann_pre);
+    nopre_run(true, &on_nopre, &ann_nopre);
+    printf("  preheat starts: normal %02d:%02d (announced at 17:00: %d min), nopre %d (announced %d)\n",
+           on_pre / 60, on_pre % 60, ann_pre, on_nopre, ann_nopre);
+    CHECK(on_pre > 0 && on_pre < 18 * 60, "normal level preheated");
+    CHECK(on_nopre < 0, "nopre level never preheated");
+    CHECK(ann_nopre == -1, "nopre: no preheat announced");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -519,8 +945,12 @@ static void test_overrides() {
 int main() {
     test_schedule();
     test_overrides();
+    test_nopre();
     test_pulse();
     test_house();
+    test_v02_scenarios();
+    test_sweeps();
+    test_program_step();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

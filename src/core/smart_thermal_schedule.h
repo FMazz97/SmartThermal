@@ -26,6 +26,10 @@ class smart_thermal_schedule {
     /** Rename and/or change a level. Passing name NULL keeps the current name. */
     bool set_level(uint8_t idx, const char* name, float temp_c);
     bool get_level(uint8_t idx, char* name_out, float* temp_out) const;
+    /** Level flags (SMART_THERMAL_LEVEL_NOPRE). @return false on a bad index. */
+    bool set_level_flags(uint8_t idx, uint8_t flags);
+    /** Flags of a level, 0 for OFF or an invalid index. */
+    uint8_t get_level_flags(uint8_t idx) const;
     uint8_t get_level_count() const;
     /** Index of a level by name (case insensitive), -1 if missing. */
     int8_t find_level(const char* name) const;

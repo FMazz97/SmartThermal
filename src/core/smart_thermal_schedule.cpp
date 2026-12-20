@@ -95,6 +95,16 @@ bool smart_thermal_schedule::get_level(uint8_t idx, char* name_out, float* temp_
     return true;
 }
 
+bool smart_thermal_schedule::set_level_flags(uint8_t idx, uint8_t flags) {
+    if (idx >= _level_count) return false;
+    _levels[idx].flags = static_cast<uint8_t>(flags & SMART_THERMAL_LEVEL_NOPRE);
+    return true;
+}
+
+uint8_t smart_thermal_schedule::get_level_flags(uint8_t idx) const {
+    return (idx < _level_count) ? _levels[idx].flags : 0U;
+}
+
 uint8_t smart_thermal_schedule::get_level_count() const {
     return _level_count;
 }
@@ -206,7 +216,9 @@ SMART_THERMAL_Err smart_thermal_schedule::set_program(const SMART_THERMAL_Progra
         if (t < SMART_THERMAL_TEMP_MIN_C || t > SMART_THERMAL_TEMP_MAX_C) {
             return SMART_THERMAL_ERR_TEMP_RANGE;
         }
-        if (tmp.add_level(name, t) < 0) return SMART_THERMAL_ERR_LEVEL;
+        int8_t li = tmp.add_level(name, t);
+        if (li < 0) return SMART_THERMAL_ERR_LEVEL;
+        tmp.set_level_flags(static_cast<uint8_t>(li), p->levels[i].flags);
     }
     for (uint8_t d = 0; d < 7U; d++) {
         SMART_THERMAL_Day day = p->days[d];

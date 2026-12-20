@@ -36,6 +36,8 @@ class SmartThermal {
         return _core.get_level(idx, nameOut, tempOut);
     }
     uint8_t getLevelCount() const { return _core.get_level_count(); }
+    bool setLevelFlags(uint8_t idx, uint8_t flags) { return _core.set_level_flags(idx, flags); }
+    uint8_t getLevelFlags(uint8_t idx) const { return _core.get_level_flags(idx); }
     int8_t findLevel(const char* name) const { return _core.find_level(name); }
     bool setDay(uint8_t dow, const SMART_THERMAL_Switch* pts, uint8_t n) { return _core.set_day(dow, pts, n); }
     uint8_t getDay(uint8_t dow, SMART_THERMAL_Switch* ptsOut, uint8_t max) const {
@@ -105,6 +107,8 @@ class SmartThermal {
     bool isAnomaly() const { return _core.is_anomaly(); }
     float getHeatPowerW() const { return _core.get_heat_power_w(); }
     float getRadiatorWarmCharge() const { return _core.get_radiator_warm_charge(); }
+    float getFlowRegime() const { return _core.get_flow_regime_c(); }
+    float getReturnRegime() const { return _core.get_return_regime_c(); }
     bool isHouseEmpty() const { return _core.is_house_empty(); }
 
     /* helpers (camelCase wrappers of the free functions) */

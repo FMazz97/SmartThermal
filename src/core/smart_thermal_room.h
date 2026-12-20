@@ -41,6 +41,9 @@ class smart_thermal_room {
     int8_t add_level(const char* name, float temp_c);
     bool set_level(uint8_t idx, const char* name, float temp_c);
     bool get_level(uint8_t idx, char* name_out, float* temp_out) const;
+    /** Level flags, e.g. SMART_THERMAL_LEVEL_NOPRE (never preheated). */
+    bool set_level_flags(uint8_t idx, uint8_t flags);
+    uint8_t get_level_flags(uint8_t idx) const;
     uint8_t get_level_count() const;
     int8_t find_level(const char* name) const;
     bool set_day(uint8_t dow, const SMART_THERMAL_Switch* pts, uint8_t n);
@@ -133,6 +136,8 @@ class smart_thermal_room {
     bool is_anomaly() const;                   /**< anomaly running or learning on hold */
     float get_heat_power_w() const;            /**< last measured power (reserved), NAN if none */
     float get_radiator_warm_charge() const;    /**< learned charge meaning "radiators warm" */
+    float get_flow_regime_c() const;           /**< learned flow temperature at steady state, NAN = unknown */
+    float get_return_regime_c() const;         /**< learned return temperature at steady state, NAN = unknown */
     bool is_house_empty() const;               /**< vacation or day out active */
 
   private:
@@ -148,11 +153,28 @@ class smart_thermal_room {
         uint8_t  type;        /* 0 none, 1 cool, 2 heat */
         uint8_t  virt;        /* 1 = virtual outdoor temperature used */
         uint16_t n;
-        float    y0;
-        float    st, sy, stt, sty, syy;
-        float    s_dte, s_q, s_hphi, s_model;
+        float    y0;          /* first reading */
+        float    t_prev;      /* last reading */
+        float    cum_d, cum_b;            /* running integrals of the known drive and of the regressor */
+        float    sa, sb, saa, sab, sbb;   /* trajectory fit A = a + theta·B (design §18.8) */
+        float    s_t, s_dte, s_q, s_h, s_hphi, s_model;
         uint32_t dur_s;
         uint8_t  empty;       /* 1 = every sample in an empty-house night */
+    };
+
+    /* identification event: joint fit of k, P and tau_rad (design §18.8, proposal 3) */
+    static const uint8_t EV_N = 7;   /* tau_rad candidates */
+    struct cold_event {
+        uint8_t  on;
+        uint8_t  virt;                   /* 1 = virtual outdoor temperature (k not updated) */
+        uint16_t n;
+        uint32_t s, on_s, off_after_s;   /* elapsed, heating time, off time after the first ON */
+        float    t0, t_prev;
+        float    cum_loss, cum_q;        /* ∫(T - Te) dt, ∫q_prior dt */
+        float    syy;
+        float    cum_h[EV_N];            /* ∫h·φ dt per candidate */
+        float    a[EV_N][6];             /* normal matrix, packed upper triangle (k, P, intercept) */
+        float    b[EV_N][3];
     };
 
     /* ---- timeline (smart_thermal_room.cpp) ---- */
@@ -164,8 +186,14 @@ class smart_thermal_room {
     void advance_timers(uint32_t dt_s);
     uint8_t decide(float t);
     bool check_preheat(float t, float s_now, float* target, uint16_t* at_off);
+    bool preheat_allowed_at(uint16_t off_min) const;
     void refresh_predictions(float s_now);
     void flow_return_step(uint32_t dt_s);
+    void water_step(uint32_t dt_s);
+    bool probes_ok() const;
+    bool water_regime_known() const;
+    float water_ref_c() const;
+    void learn_delay(float l_est, float w);
     void clamp_model();
     float pulse_estimate_s() const;
 #ifndef SMART_THERMAL_NO_TEXT
@@ -183,6 +211,7 @@ class smart_thermal_room {
     bool workday_at(uint16_t off_min) const;
     void kf_init(float t);
     void kf_step(float dt_s, float u_eff, float t_meas);
+    void kf_measure_h(float h_meas);
     void simulate(uint16_t on_after_min, uint16_t horizon_min, float target, bool stop_at_peak,
                   sim_result* r) const;
 
@@ -197,6 +226,9 @@ class smart_thermal_room {
     void seg_add(float dt_s, float t, uint8_t type, uint8_t virt);
     void events_on_command_change(uint8_t cmd);
     void events_step(float dt_s, float t);
+    void ev_step(float dt_s, float t);
+    void ev_radiators_step(float dt_s, float u, float t);
+    void ev_finish();
     void profile_step();
     void apply_param(float* val, float* w_acc, float est, float w, float w_max, float lo, float hi,
                      float step_abs);
@@ -212,6 +244,7 @@ class smart_thermal_room {
     float  _k, _p, _tau, _l_mean, _l_dev, _tev;
     float  _w_k, _w_p, _w_tau, _w_l, _w_tev;
     float  _hcut, _w_hcut;  /* radiator charge meaning "radiators warm" */
+    float  _tf_reg, _tr_reg; /* flow / return at steady state, learned with the probes (design §18.1) */
     int8_t _profile[SMART_THERMAL_PROFILE_SLOTS];
 
     /* observer [T, h, q] and covariance */
@@ -270,6 +303,12 @@ class smart_thermal_room {
     float    _pulse_est_s;
     bool     _fr_on;
     bool     _fr_armed;
+    float    _fr_ret0;      /* return at the start of the calibration */
+    float    _pulse_ret0;   /* return at the start of the pulse */
+    /* probes (design §18) */
+    float    _flow_ema, _ret_ema;  /* ~5 min means, steadiness test */
+    bool     _lm_on;        /* boiler delay measured from the flow temperature */
+    float    _lm_flow0;
 
     /* preheat latch and cached predictions */
     bool     _pre_latched;
@@ -296,10 +335,9 @@ class smart_thermal_room {
 
     /* learning state */
     segment  _seg;
-    bool     _tau_on;
-    bool     _tau_empty;
-    float    _tau_t0, _tau_h0, _tau_phi0, _tau_int, _tau_dev, _tau_qdev;
-    uint32_t _tau_s;
+    cold_event _ev;
+    float    _evh[EV_N];    /* virtual radiators: charge for each tau_rad candidate, always simulated */
+    uint32_t _evh_s;        /* seconds of continuous simulation (initial charge forgotten after ~5 h) */
     bool     _l_on;
     bool     _l_empty;
     float    _l_ts, _l_hs, _l_h0;

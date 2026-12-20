@@ -1,0 +1,50 @@
+name: Native tests
+
+# Builds the core with strict warnings on a 64-bit Linux host (unsigned long is 64 bit
+# here: narrowing that AVR, ESP32 and Windows never show) and runs the native tests.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+
+jobs:
+  native-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compiler
+        run: g++ --version
+
+      - name: Core, strict warnings
+        run: |
+          mkdir -p out
+          for f in src/core/*.cpp; do
+            g++ -std=c++11 -O2 -DSMART_THERMAL_NATIVE -I src/core \
+                -Wall -Wextra -Wconversion -Wsign-conversion -Werror \
+                -c "$f" -o "out/$(basename "$f" .cpp).o"
+          done
+
+      - name: Text format excluded (SMART_THERMAL_NO_TEXT)
+        run: |
+          for f in src/core/*.cpp; do
+            g++ -std=c++11 -O2 -DSMART_THERMAL_NATIVE -DSMART_THERMAL_NO_TEXT -I src/core \
+                -Wall -Wextra -Wconversion -Wsign-conversion -Werror \
+                -c "$f" -o /dev/null
+          done
+
+      - name: Native tests
+        run: |
+          g++ -std=c++11 -O2 -DSMART_THERMAL_NATIVE -I src/core -Wall -Wextra -Werror \
+              test/native/test_main.cpp out/*.o -lm -o out/st_test
+          ./out/st_test
+
+      - name: Benchmark scenario (copies identical, PC reference)
+        run: |
+          cmp examples/Benchmark/bench_sim.h examples/benchmark_idf/main/bench_sim.h
+          g++ -std=c++11 -O2 -DSMART_THERMAL_NATIVE -I src/core -Wall -Wextra -Werror \
+              test/native/bench_main.cpp out/*.o -lm -o out/st_bench
+          ./out/st_bench > out/bench_pc.csv
+          tail -n 4 out/bench_pc.csv

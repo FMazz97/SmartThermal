@@ -25,16 +25,24 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   points valid across midnight and across the week. Antifreeze floor (5 °C default).
 - Text format for the program (`L Comfort 21.0`, `D Mon-Fri 06:30=Comfort 22:30=Eco`),
   same format for printing and parsing: ideal for a Telegram bot or a serial console.
+  Levels can be marked `nopre` (`L Back 19.0 nopre`): a change to them is never
+  preheated, handy for a short "coming home" period.
 - Thermal model without radiator sensors: house losses `k`, radiator power `P`, radiator
   inertia `tau`, boiler delay `L`, internal gains `q` (cooking, people, sun) with an
   hourly workday profile. A 3-state Kalman filter tracks room temperature, radiator
   charge and internal gains, so close restarts with warm radiators are handled.
-- Open-window detection (heating off, automatic resume), anomaly detection with a
-  learning hold of 60-120 min depending on severity.
+- `k`, `P` and `tau` are also identified **together** at every heating cycle, against seven
+  virtual radiators simulated in the background: fast rooms (internal insulation, attics)
+  are learned too. Supported range: house time constant from 5 h without flow/return
+  probes, from 3 h with them (details in the design document).
+- Open-window detection (heating off, automatic resume): the room must lose heat at least
+  twice as fast as usual, so a late boiler start is not taken for a window. Anomaly
+  detection with a learning hold of 60-120 min depending on severity.
 - Overrides (API only): until the next switch point, for N minutes, manual, day out with
   return time; vacation; forced ON for N minutes; a short **radiator pulse** that only
-  warms the radiators up (ends when flow - return drops below 15 °C if measured,
-  otherwise when the model says the radiators are warm, about 15 min; 30 min cap).
+  warms the radiators up (with flow/return probes: when the return has made 90 % of its
+  rise to its learned steady value; without: when the model says the radiators are warm,
+  about 15 min; 30 min cap).
 - Empty-house learning: during a vacation or a day out, the night window (22:00-05:00,
   configurable) has no people, cooking or sun, so its data count more for the model.
 - Degraded modes: indoor-only (virtual outdoor temperature), basic thermostat while the
@@ -43,7 +51,9 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   lines and as portable bytes with CRC: identical on AVR and ESP32, so a room can be
   copied from one board to another. You choose where to store them (EEPROM, NVS, file).
 - Optional inputs: real heating state (another thermostat may turn the boiler on),
-  measured flow and return temperatures, measured hydraulic power.
+  flow and return temperatures, measured hydraulic power. With flow and return probes the
+  library learns their steady values, measures the boiler delay and the radiator charge
+  from the water (also when domestic hot water interrupts the heating).
 
 ## How it works
 
@@ -121,19 +131,24 @@ discontinuities (no learning across them). `millis()` is not needed.
 ```cpp
 SMART_THERMAL_Inputs in = smart_thermal_make_inputs(t, t_room, t_ext);
 in.heat_actual  = 1;      // optional: real heating state during the last minute (-1 unknown)
-in.t_flow       = 58.5f;  // optional: measured flow temperature
-in.t_return     = 41.0f;  // optional: measured return temperature
-in.heat_power_w = 4200;   // optional: measured hydraulic power (W)
+in.t_flow       = 58.5f;  // optional: flow temperature at the manifold
+in.t_return     = 41.0f;  // optional: return temperature at the manifold
+in.heat_power_w = 4200;   // optional: measured hydraulic power (W), diagnostics only
 heat = room.update(in);
 ```
 
-Set the nominal flow temperature with `SMART_THERMAL_Config::t_flow_c` if you know it
-(0 = unknown): the radiator output then depends on the room temperature (EN 442).
+Without probes, set the nominal flow temperature with `SMART_THERMAL_Config::t_flow_c` if
+you know it (0 = unknown): the radiator output then depends on the room temperature
+(EN 442). With probes the library learns the water temperature at steady state by itself
+(`getFlowRegime()`, `getReturnRegime()`). The pump is assumed to run whenever the heating is
+really on. Keep thermostatic valves in the controlled room open (or above the setpoint):
+when they close, the water temperature overrates the heat given to the room.
 
 ## Text format
 
 ```text
-L <name> <temp>                     create or modify a level (5..30 °C, name without spaces)
+L <name> <temp> [nopre]             create or modify a level (5..30 °C, name without spaces);
+                                    nopre = never preheated (a line without it clears it)
 D <days> hh:mm=<level> ...          replace days: Mon..Sun, 1..7, ranges, lists, All
 D <days> -                          clear days
 # comment
@@ -147,7 +162,7 @@ Exclude the text code with `-D SMART_THERMAL_NO_TEXT`.
 ```text
 L Comfort 21.0                                   program (print_program)
 D Mon-Fri 06:30=Comfort 08:30=Eco 17:30=Comfort 22:30=Eco
-M Th=18.45 P=3.181 tau=33.85 L=4.35 Ld=2.63 Tev=nan hc=0.330    learned model (print_model)
+M Th=18.45 P=3.181 tau=33.85 L=4.35 Ld=2.63 Tev=nan hc=0.330 Tf=60.0 Tr=49.5   learned model
 W k=75.5 P=37.1 tau=16.6 L=100.0 Tev=0.0 hc=0.0
 Q 0.00 0.00 ... 1.00 0.70 0.00 -0.05 0.00
 ```
@@ -157,11 +172,13 @@ carry no version: unknown keys are ignored, missing keys keep their value, value
 outside the plausibility limits are brought inside them. `Th` is the house time constant
 (h), `P` the radiator power (°C/h), `tau` the radiator time constant (min), `L`/`Ld` the
 boiler delay (min), `Tev` the virtual outdoor temperature, `hc` the radiator charge that
-means "warm", `W` the reliability of each value, `Q` the hourly internal gains (°C/h).
+means "warm", `Tf`/`Tr` the flow and return at steady state (`nan` = unknown), `W` the
+reliability of each value, `Q` the hourly internal gains (°C/h).
 
 The binary exports (`export_program_bin`, `export_model_bin`) write the same fields as
-little-endian bytes with a format byte and a CRC-16: 82 bytes for the model, at most
-336 for the program.
+little-endian bytes with a format byte and a CRC-16: 90 bytes for the model, at most
+344 for the program (format 2). Format 1, written by v0.1, is still read, so data saved in
+EEPROM survive the update.
 
 ## Examples
 
@@ -169,7 +186,7 @@ little-endian bytes with a format byte and a CRC-16: 82 bytes for the model, at 
 | :--- | :--- | :--- |
 | `SimulatedRoom` | `simulated_room` | controller against a simulated house, accelerated time |
 | `ScheduleText` | `schedule_text` | edit/print the program as text, binary save and restore |
-| `Benchmark` | `benchmark_idf` | 30 simulated days at full speed: CPU time of `update()`, lowest free memory, learned model, as CSV |
+| `Benchmark` | `benchmark_idf` | 30 simulated days at full speed (about 30 min on a Mega; `-DBENCH_DAYS=10 -DBENCH_STRESS_DAYS=1` for a 12 min run): CPU time of `update()`, lowest free memory, learned model, as CSV |
 
 The benchmark prints CSV rows plus `#` comment lines (`#cols:` names the columns).
 `scripts/serial_csv_logger.py` (needs `pip install pyserial`) records it: the columns come
@@ -179,21 +196,26 @@ the same scenario to `test/native/out/bench_pc.csv`.
 
 ## Resources
 
-Measured with PlatformIO, `SimulatedRoom` on an Arduino Mega 2560: 1.3 KB RAM and 38 KB
-flash for the whole sketch. Unused functions are not linked: on the Mega the binary
-model export/import adds about 3 KB of flash, the binary program 2 KB, the text model
-print 4 KB, only when called. They use no RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocation, no virtual,
-no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion` on AVR.
+Measured with PlatformIO on an Arduino Mega 2560: one room object is 1.3 KB of RAM;
+`SimulatedRoom` uses 1.8 KB of RAM and 50 KB of flash for the whole sketch. Unused
+functions are not linked: on the Mega the binary model export/import adds about 3 KB of
+flash, the binary program 2 KB, the text model print 4 KB, only when called. They use no
+RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocation, no
+virtual, no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion
+-Wsign-conversion` on AVR and on 64-bit Linux (CI).
 
-`Benchmark` on a Mega 2560: `update()` takes about 30 ms on average, up to 0.5 s (1 s with
-a 24 h preheat horizon) while it searches the preheat start. The call blocks for that
-time: size your serial receive buffers accordingly.
+`Benchmark` on a Mega 2560 (v0.1): `update()` takes about 30 ms on average, up to 0.5 s
+(1 s with a 24 h preheat horizon) while it searches the preheat start. The call blocks for
+that time: size your serial receive buffers accordingly.
 
 ## Tests
 
 `test/native` simulates weeks of operation of a house whose parameters the library does
-not know (cold nights, cooking, domestic-hot-water delays, an open window, indoor-only
-operation) and checks learning, arrival temperature and overshoot.
+not know (cold nights, cooking, domestic-hot-water delays also in the middle of a heating
+cycle, an open window, indoor-only operation, a reboot, flow/return probes, slow and fast
+rooms, rooms with a light and a heavy part, 15 to 20 °C program steps) and checks learning,
+arrival temperature, overshoot and false windows. The GitHub workflow
+`native-tests.yml` builds the core with `-Werror` on Linux and runs the tests.
 
 ```bat
 test\native\build_msvc.bat

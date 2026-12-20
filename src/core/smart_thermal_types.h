@@ -27,17 +27,19 @@
 #define SMART_THERMAL_TEMP_MIN_C        5.0f  /**< lowest level temperature */
 #define SMART_THERMAL_TEMP_MAX_C        30.0f /**< highest level temperature */
 #define SMART_THERMAL_MINUTES_PER_DAY   1440U
-#define SMART_THERMAL_MINUTES_PER_WEEK  10080UL
+#define SMART_THERMAL_MINUTES_PER_WEEK  static_cast<uint32_t>(10080)
 #define SMART_THERMAL_PROFILE_SLOTS     24    /**< hourly internal-gain profile */
+#define SMART_THERMAL_HOUSE_TAU_MIN_H   2.0f  /**< shortest plausible house time constant 1/k (h) */
+#define SMART_THERMAL_POWER_MAX_C_H     20.0f /**< largest plausible radiator power P (°C/h): a fast room needs a large P */
 
 #define SMART_THERMAL_PROGRAM_MAGIC     0x5350U /* "SP" */
-#define SMART_THERMAL_PROGRAM_VERSION   1U
+#define SMART_THERMAL_PROGRAM_VERSION   2U    /**< 2: level flags */
 
 /* Portable binary exports (little endian, field by field, same bytes on every MCU):
  * "ST" + format + type ('M' model / 'P' program) + payload + CRC-16. */
-#define SMART_THERMAL_BIN_FORMAT        1U
-#define SMART_THERMAL_MODEL_BIN_SIZE    82U   /**< exact size of a model export */
-#define SMART_THERMAL_PROGRAM_BIN_MAX   336U  /**< largest program export */
+#define SMART_THERMAL_BIN_FORMAT        2U    /**< written; format 1 (v0.1) is still read */
+#define SMART_THERMAL_MODEL_BIN_SIZE    90U   /**< exact size of a model export (format 1: 82) */
+#define SMART_THERMAL_PROGRAM_BIN_MAX   344U  /**< largest program export (format 1: 336) */
 
 /* Day-of-week convention: 0 = Monday ... 6 = Sunday. */
 enum SMART_THERMAL_Dow {
@@ -148,7 +150,11 @@ enum SMART_THERMAL_OverrideType {
 typedef struct {
     char    name[SMART_THERMAL_NAME_LEN];  /**< no spaces, '\0' terminated */
     int16_t temp_dc;                        /**< tenths of °C */
+    uint8_t flags;                          /**< SMART_THERMAL_LEVEL_NOPRE ... */
 } SMART_THERMAL_Level;
+
+/** Level flag: a change toward this level is never preheated (design §18.6). */
+#define SMART_THERMAL_LEVEL_NOPRE 0x01U
 
 typedef struct {
     uint16_t minute;   /**< 0..1439 local */
