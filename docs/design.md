@@ -1090,7 +1090,7 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    g++ 15 a 64 bit; i test si fermavano su un `/*` dentro un commento (`-Wcomment`,
    corretto). Seconda esecuzione: 3 verifiche delle stanze veloci fallite perché i criteri
    erano tarati su una sola traiettoria; rivisti in verifiche su 8 semi e campo supportato
-   da 5 h anche con le sonde (§5.7, §18.8). Da confermare con la prossima esecuzione.
+   da 5 h anche con le sonde (§5.7, §18.8). Terza esecuzione: superata. **Chiuso.**
 6. Errore di avr-gcc 7.3.0 (punto 2), da segnalare. Stesso compilatore in PlatformIO
    (`toolchain-atmelavr` 1.70300) e nell'IDE Arduino (pacchetto "Arduino AVR Boards" 1.8.8,
    `avr-gcc 7.3.0-atmel3.6.1-arduino7`).
