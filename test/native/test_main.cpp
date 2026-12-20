@@ -2,8 +2,8 @@
  * Native (PC) tests of SmartThermal.
  *
  * Build (MSVC):  test\native\build_msvc.bat
- * Build (gcc):   g++ -std=c++11 -O2 -DSMART_THERMAL_NATIVE -I src/core src/core/*.cpp \
- *                    test/native/test_main.cpp -o st_test
+ * Build (gcc):   see .github/workflows/native-tests.yml (core objects, then this file;
+ *                no wildcard written here: a slash-star inside this comment breaks -Werror)
  *
  * 1. Schedule and text format unit tests.
  * 2. Closed-loop simulation of a "true" house (parameters unknown to the library):
