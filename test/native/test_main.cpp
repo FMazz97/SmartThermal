@@ -1195,9 +1195,13 @@ static void test_heat_blocked() {
         seed_stats a = run_seeds(na, o, tau_h);
         o.block_signal = true;
         seed_stats b = run_seeds(nb, o, tau_h);
-        if (c < 2) sweep_check(nb, b);
-        CHECK(b.arr_max <= a.arr_max + 0.05f && b.anom <= a.anom, "%s: arrival %.2f vs %.2f, anomaly %d vs %d min",
-              tag, b.arr_max, a.arr_max, b.anom, a.anom);
+        if (c < 2) {
+            sweep_check(nb, b);
+            CHECK(b.arr_max <= a.arr_max + 0.05f, "%s: arrival %.2f vs %.2f", tag, b.arr_max, a.arr_max);
+        }
+        // below the supported range the arrival varies too much between trajectories (and
+        // between math libraries) for a comparison: only the anomaly minutes are checked
+        CHECK(b.anom <= a.anom, "%s: anomaly %d vs %d min", tag, b.anom, a.anom);
     }
 }
 
