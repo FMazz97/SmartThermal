@@ -37,7 +37,7 @@
 
 /* Portable binary exports (little endian, field by field, same bytes on every MCU):
  * "ST" + format + type ('M' model / 'P' program) + payload + CRC-16. */
-#define SMART_THERMAL_BIN_FORMAT        2U    /**< written; format 1 (v0.1) is still read */
+#define SMART_THERMAL_BIN_FORMAT        2U    /**< written; format 1 (development builds before 0.1.0) is still read */
 #define SMART_THERMAL_MODEL_BIN_SIZE    90U   /**< exact size of a model export (format 1: 82) */
 #define SMART_THERMAL_PROGRAM_BIN_MAX   344U  /**< largest program export (format 1: 336) */
 
@@ -92,6 +92,8 @@ typedef struct {
     float  t_flow;        /**< measured flow temperature °C, NAN = use config t_flow_c */
     float  heat_power_w;  /**< measured hydraulic power W (flow, return, flow rate), NAN = n/a */
     float  t_return;      /**< measured return temperature °C, NAN = n/a */
+    int8_t heat_blocked;  /**< 1 = the boiler gives no heat to the radiators this minute (DHW
+                               priority, lockout...), 0 = no, -1 = unknown. Learning only. */
 } SMART_THERMAL_Inputs;
 
 /* ------------------------------------------------------------------------- */
@@ -188,6 +190,7 @@ typedef struct {
     uint8_t  type;          /**< SMART_THERMAL_OverrideType */
     float    temp_c;        /**< override temperature (NAN = antifreeze only) */
     uint16_t remaining_min; /**< 0xFFFF = until cleared or until the next switch point */
+    float    return_temp_c; /**< day out: temperature from the return time, NAN = program */
 } SMART_THERMAL_OverrideInfo;
 
 /* ------------------------------------------------------------------------- */
@@ -225,6 +228,7 @@ typedef struct {
     uint8_t  learning_enable;
     uint8_t  conf_min;             /**< model confidence (%) required to leave BASIC */
     float    force_max_c;          /**< forced ON stops above this, 0 = disabled */
+    uint16_t return_hold_min;      /**< override at the return temperature after a vacation or day out (1..240) */
     float    heat_power_on_w;      /**< measured power above this means "heating active" */
     uint16_t night_start_min;      /**< empty-house night window start (no sun, no people) */
     uint16_t night_end_min;        /**< empty-house night window end */

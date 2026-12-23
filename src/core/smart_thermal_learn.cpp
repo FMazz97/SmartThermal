@@ -137,7 +137,8 @@ void smart_thermal_room::detect(float dt_s, float t) {
             float w_thr = _cfg.window_slope_c_h + u_k + _k * dte;
             // and the room must really cool faster than it would with the radiators off
             bool fast_drop = slope <= -(_cfg.window_slope_c_h + _k * dte);
-            if (_win_block_s == 0U && e <= -w_thr && fast_drop && (tmax - t) >= _cfg.window_drop_c) {
+            // not while the heat source is blocked: the slower room is explained (design §3)
+            if (_win_block_s == 0U && !_blk_hold && e <= -w_thr && fast_drop && (tmax - t) >= _cfg.window_drop_c) {
                 _win_cond_s += dt;
             } else {
                 _win_cond_s = 0;
@@ -176,7 +177,7 @@ void smart_thermal_room::detect(float dt_s, float t) {
     bool out_band = (e < -(thr + u_k)) || (e > thr + u_p);
     bool quiet = (e > -0.5f * (thr + u_k)) && (e < 0.5f * (thr + u_p));
     if (!_anom_on) {
-        if (out_band) {
+        if (out_band && !_blk_hold) {
             _anom_cond_s += dt;
         } else {
             _anom_cond_s = 0;

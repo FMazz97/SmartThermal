@@ -32,7 +32,7 @@ static size_t st_bin_finish(smart_thermal_bw* w) {
 }
 
 /** Check header and CRC. @return OK and a reader positioned on the payload. */
-/* Formats read: 1 (v0.1) and 2. The format found is returned in *format. */
+/* Formats read: 1 (development builds before 0.1.0) and 2. The format found is returned in *format. */
 static SMART_THERMAL_Err st_bin_open(const uint8_t* buf, size_t len, uint8_t type, smart_thermal_br* r,
                                      uint8_t* format) {
     if (buf == NULL || len < 6U) return SMART_THERMAL_ERR_ARG;

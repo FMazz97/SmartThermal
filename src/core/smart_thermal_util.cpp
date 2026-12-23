@@ -253,6 +253,7 @@ SMART_THERMAL_Inputs smart_thermal_make_inputs(const SMART_THERMAL_Time& time,
     in.t_flow = NAN;
     in.heat_power_w = NAN;
     in.t_return = NAN;
+    in.heat_blocked = SMART_THERMAL_HEAT_UNKNOWN;
     return in;
 }
 
@@ -289,6 +290,7 @@ void smart_thermal_default_config(SMART_THERMAL_Config* c) {
     c->learning_enable = 1U;
     c->conf_min = 30U;
     c->force_max_c = 0.0f;
+    c->return_hold_min = 60U;
     c->heat_power_on_w = 100.0f;
     c->night_start_min = 22U * 60U;
     c->night_end_min = 5U * 60U;

@@ -135,6 +135,7 @@ struct house {
     /* optional flow/return probes at the manifold */
     float probe;            // stagnant water temperature at the probes (pump stopped)
     float flow, ret;        // last probe readings
+    bool  blocked;          // the boiler serves hot water: no heat to the radiators (heat_blocked)
 };
 
 static void house_init(house* hs, float k, float p, float tau, float t0) {
@@ -188,6 +189,8 @@ static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
             firing = false;
         }
     }
+    // DHW priority at the start (delay beyond the 3 min ignition) or in the middle
+    hs->blocked = cmd && ((hs->delay_min > 3.0f && hs->on_elapsed_min < hs->delay_min) || hs->dhw_left_min > 0.0f);
     float u = firing ? 1.0f : 0.0f;
     float a = expf(-dt_min / hs->tau);
     float h1 = u + (hs->h - u) * a;
@@ -228,6 +231,7 @@ struct metrics {
     float arr_err_max;
     float over_max;
     int   cycles;
+    float ret_err;            // day out with a return temperature: T - (return - 0.5) at the return
     int   false_win_min;      // window reported open while it was closed
     int   win_after_restart;  // ... of which in the 2 hours after a reboot
     int   anom_min;           // minutes with anomaly or learning hold
@@ -257,6 +261,13 @@ struct sim_opts {
     unsigned program_n;
     float comfort_c;             // comfort temperature of that program (arrival target - 0.5)
     uint32_t seed;               // random sequence of the run, 0 = 12345
+    int   input_mode;            // room input from a probe read every 30 s: 0 latest reading,
+                                 // 1 mean of the 2 readings of the minute, 2 mean of 10 (5 min),
+                                 // 3 latest reading with isolated NAN minutes
+    bool  block_signal;          // heat_blocked given to the library (DHW priority)
+    int   away_day;              // > 0: day out from 08:00 at 16 C until away_ret_min ...
+    int   away_ret_min;
+    float away_ret_temp;         // ... with this return temperature (NAN = program)
 };
 
 static void run_house(const char* title, int days, bool use_ext, float ext_base, bool window_event,
@@ -299,6 +310,10 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     int anomaly_min = 0;
 
     memset(m, 0, sizeof(*m));
+    m->ret_err = NAN;
+    float reads[10];
+    int read_head = 0, read_n = 0;
+    for (int i = 0; i < 10; i++) reads[i] = 18.0f;
     uint32_t mono0 = 1700000000u;
     int out = 0;
     int last_out = 0;
@@ -316,7 +331,15 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         float q = internal_gain(dow, mod, day);
         bool away = (vac_from >= 0 && (day > vac_from || (day == vac_from && mod >= 8 * 60)) &&
                      (day < vac_to || (day == vac_to && mod < 17 * 60 + 30)));
-        if (away) q = 0.0f;  // nobody at home
+        bool day_out = (o != NULL && o->away_day > 0 && day == o->away_day && mod >= 8 * 60 && mod < o->away_ret_min);
+        if (away || day_out) q = 0.0f;  // nobody at home
+        if (day_out && mod == 8 * 60) {
+            room.set_away_until(static_cast<uint8_t>(o->away_ret_min / 60), static_cast<uint8_t>(o->away_ret_min % 60),
+                                16.0f, o->away_ret_temp);
+        }
+        if (o != NULL && o->away_day > 0 && day == o->away_day && mod == o->away_ret_min) {
+            m->ret_err = hs.t - (o->away_ret_temp - 0.5f);
+        }
         if (vac_from >= 0 && day == vac_from && mod == 8 * 60) {
             // vacation until day vac_to 17:30, keeping 16 °C
             room.set_vacation(mono0 + static_cast<uint32_t>(vac_to * 1440 + 17 * 60 + 30) * 60u, 16.0f);
@@ -325,11 +348,28 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         hs.window_k = 0.0f;
         if (window_event && day == 9 && mod >= 7 * 60 + 40 && mod < 7 * 60 + 55) hs.window_k = 2.5f;
 
-        // plant: 6 sub-steps of 10 s
-        for (int s = 0; s < 6; s++) house_step(&hs, out, te, q, 1.0f / 6.0f);
-
-        // sensor: DS18B20 quantisation
-        float meas = floorf(hs.t / 0.0625f + 0.5f) * 0.0625f;
+        // plant: 6 sub-steps of 10 s; the probe is read every 30 s (DS18B20 quantisation)
+        bool blocked = false;
+        for (int s = 0; s < 6; s++) {
+            house_step(&hs, out, te, q, 1.0f / 6.0f);
+            blocked = blocked || hs.blocked;
+            if (s == 2 || s == 5) {
+                reads[read_head] = floorf(hs.t / 0.0625f + 0.5f) * 0.0625f;
+                read_head = (read_head + 1) % 10;
+                if (read_n < 10) read_n++;
+            }
+        }
+        int mode_in = (o != NULL) ? o->input_mode : 0;
+        float meas = reads[(read_head + 9) % 10];
+        if (mode_in == 1 || mode_in == 2) {
+            int n = (mode_in == 1) ? 2 : 10;
+            if (n > read_n) n = read_n;
+            float sum = 0.0f;
+            for (int i = 1; i <= n; i++) sum += reads[(read_head + 10 - i) % 10];
+            meas = sum / static_cast<float>(n);
+        } else if (mode_in == 3 && (minute_abs % 97 == 50 || (minute_abs % 97 == 51 && (minute_abs / 97) % 4 == 0))) {
+            meas = NAN;  // reading lost (CRC error, bus noise): one minute, sometimes two in a row
+        }
         SMART_THERMAL_Time tm;
         tm.mono_s = mono0 + static_cast<uint32_t>(minute_abs) * 60u;
         tm.dow = static_cast<uint8_t>(dow);
@@ -340,6 +380,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             in.t_flow = hs.flow;
             in.t_return = hs.ret;
         }
+        if (o != NULL && o->block_signal) in.heat_blocked = blocked ? 1 : 0;
         if (o != NULL && day == o->restart_day && mod == o->restart_min) {
             // reboot: a new object, model and program restored from the portable export
             uint8_t mb[SMART_THERMAL_MODEL_BIN_SIZE];
@@ -446,7 +487,7 @@ static void test_exports(smart_thermal_room& room) {
     a[10] ^= 0x01;
     CHECK(other.import_model_bin(a, la) == SMART_THERMAL_ERR_CRC, "model bin crc");
     a[10] ^= 0x01;
-    // format 1 (v0.1): no flow/return regime, still read
+    // format 1 (development builds before 0.1.0): no flow/return regime, still read
     uint8_t f1[SMART_THERMAL_MODEL_BIN_SIZE];
     memcpy(f1, a, 56);                  // header + 13 floats
     memcpy(f1 + 56, a + 64, 24);        // profile, without the two regime floats
@@ -701,9 +742,10 @@ static const unsigned SEEDS = 8;
 static const uint32_t SEED_LIST[SEEDS] = {12345u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
 
 struct seed_stats {
-    float arr_mean, arr_max, over, th_ratio, p, tau;  // medians
-    float worst_arr_max, worst_over;
+    float arr_mean, arr_max, over, th_ratio, p, tau, l, ret_err;  // medians (ret_err: |error| at the return)
+    float worst_arr_max, worst_over, worst_ret_err;
     int worst_win;
+    int anom;  // median minutes of anomaly or learning hold
 };
 
 static float median_of(float* v, unsigned n) {
@@ -720,7 +762,7 @@ static float median_of(float* v, unsigned n) {
 }
 
 static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
-    float am[SEEDS], ax[SEEDS], ov[SEEDS], th[SEEDS], pp[SEEDS], ta[SEEDS];
+    float am[SEEDS], ax[SEEDS], ov[SEEDS], th[SEEDS], pp[SEEDS], ta[SEEDS], ll[SEEDS], re[SEEDS], an[SEEDS];
     seed_stats st;
     memset(&st, 0, sizeof(st));
     for (unsigned i = 0; i < SEEDS; i++) {
@@ -734,6 +776,10 @@ static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
         th[i] = room.get_house_time_constant_h() / true_tau_h;
         pp[i] = room.get_heating_power();
         ta[i] = room.get_radiator_time_constant_min();
+        ll[i] = room.get_boiler_delay_min();
+        re[i] = smart_thermal_is_valid(m.ret_err) ? fabsf(m.ret_err) : 0.0f;
+        an[i] = static_cast<float>(m.anom_min);
+        if (re[i] > st.worst_ret_err) st.worst_ret_err = re[i];
         if (ax[i] > st.worst_arr_max) st.worst_arr_max = ax[i];
         if (ov[i] > st.worst_over) st.worst_over = ov[i];
         if (m.false_win_min > st.worst_win) st.worst_win = m.false_win_min;
@@ -744,9 +790,13 @@ static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
     st.th_ratio = median_of(th, SEEDS);
     st.p = median_of(pp, SEEDS);
     st.tau = median_of(ta, SEEDS);
-    printf("  %-24s median of %u: arr %.2f/%.2f over %.2f | 1/k %5.1f P %5.2f tau %4.1f | worst max %.2f win %d\n",
-           name, SEEDS, st.arr_mean, st.arr_max, st.over, st.th_ratio * true_tau_h, st.p, st.tau,
-           st.worst_arr_max, st.worst_win);
+    st.l = median_of(ll, SEEDS);
+    st.ret_err = median_of(re, SEEDS);
+    st.anom = static_cast<int>(median_of(an, SEEDS));
+    printf("  %-24s median of %u: arr %.2f/%.2f over %.2f | 1/k %5.1f P %5.2f tau %4.1f L %4.1f | worst max %.2f "
+           "win %d anom %d\n",
+           name, SEEDS, st.arr_mean, st.arr_max, st.over, st.th_ratio * true_tau_h, st.p, st.tau, st.l,
+           st.worst_arr_max, st.worst_win, st.anom);
     return st;
 }
 
@@ -1000,15 +1050,170 @@ static void test_overrides() {
     CHECK(room.get_mode() != SMART_THERMAL_MODE_FAULT, "recovered");
 }
 
+/* ------------------------------------------------------------------------- */
+/* 4. Return temperature, room input, heat source blocked (design §3, §8)     */
+/* ------------------------------------------------------------------------- */
+
+struct clk {
+    uint32_t mono;
+    int mow;  // minute of the week, Monday 00:00 = 0
+};
+
+static uint8_t clk_step(smart_thermal_room& room, clk* c, float t_room) {
+    c->mono += 60u;
+    c->mow = (c->mow + 1) % (7 * 1440);
+    SMART_THERMAL_Time tm;
+    tm.mono_s = c->mono;
+    tm.dow = static_cast<uint8_t>(c->mow / 1440);
+    tm.minute_of_day = static_cast<uint16_t>(c->mow % 1440);
+    tm.flags = SMART_THERMAL_TIME_MONO_OK | SMART_THERMAL_TIME_LOCAL_OK;
+    return room.update(tm, t_room, 5.0f);
+}
+
+/* steps until the given minute of the week; returns the first ON minute (-1 = none) */
+static int clk_run_to(smart_thermal_room& room, clk* c, int mow_end, float t_room) {
+    int first_on = -1;
+    while (c->mow != mow_end) {
+        if (clk_step(room, c, t_room) != 0U && first_on < 0) first_on = c->mow;
+    }
+    return first_on;
+}
+
+static void test_return_temp() {
+    printf("[return temperature after a day out or a vacation]\n");
+    const int TUE = 1440;
+    smart_thermal_room room;
+    for (unsigned i = 0; i < sizeof(PROGRAM) / sizeof(PROGRAM[0]); i++) room.parse_line(PROGRAM[i], NULL);
+    clk c = {100000u, TUE + 10 * 60 - 1};
+    clk_step(room, &c, 16.0f);  // Tue 10:00, Eco
+
+    // day out until 23:00 (program: Night from 22:30), back at 20.5 C
+    room.set_away_until(23, 0, 16.0f, 20.5f);
+    clk_step(room, &c, 16.0f);
+    CHECK(fabsf(room.get_setpoint() - 16.0f) < 0.01f, "away %.1f", room.get_setpoint());
+    SMART_THERMAL_OverrideInfo oi;
+    room.get_override_info(&oi);
+    CHECK(oi.type == SMART_THERMAL_OVERRIDE_AWAY && fabsf(oi.return_temp_c - 20.5f) < 0.01f, "away info return %.1f",
+          oi.return_temp_c);
+    SMART_THERMAL_Change ch;
+    CHECK(room.get_next_change(&ch) && ch.in_min == 23 * 60 - (10 * 60 + 1) && fabsf(ch.temp_c - 20.5f) < 0.01f,
+          "next change %u min to %.1f", ch.in_min, ch.temp_c);
+    int on = clk_run_to(room, &c, TUE + 23 * 60 - 1, 16.5f);
+    clk_step(room, &c, 16.5f);  // 23:00
+    printf("  day out: preheat from %02d:%02d, at 23:00 setpoint %.1f\n", (on % 1440) / 60, on % 60,
+           room.get_setpoint());
+    CHECK(on > TUE + 18 * 60 && on < TUE + 23 * 60, "preheat before the return");
+    CHECK(fabsf(room.get_setpoint() - 20.5f) < 0.01f, "return temperature %.1f", room.get_setpoint());
+    room.get_override_info(&oi);
+    CHECK(oi.type == SMART_THERMAL_OVERRIDE_FOR && oi.remaining_min == 60, "return hold %u min", oi.remaining_min);
+    CHECK(!room.is_house_empty(), "house no longer empty");
+    clk_run_to(room, &c, TUE + 23 * 60 + 59, 20.5f);
+    CHECK(fabsf(room.get_setpoint() - 20.5f) < 0.01f, "still return temperature at 23:59");
+    clk_step(room, &c, 20.5f);  // Wed 00:00
+    CHECK(fabsf(room.get_setpoint() - 18.0f) < 0.01f, "program again (Night) %.1f", room.get_setpoint());
+
+    // vacation ending Wed 13:00 (program: Eco), back at 20 C; an older manual override is replaced
+    room.set_override_manual(23.0f);
+    room.set_vacation(c.mono + static_cast<uint32_t>(13 * 60) * 60u, 16.0f, 20.0f);
+    uint32_t vend = 0;
+    float vt = 0.0f, vr = 0.0f;
+    CHECK(room.get_vacation(&vend, &vt, &vr) && fabsf(vr - 20.0f) < 0.01f, "vacation return %.1f", vr);
+    clk_run_to(room, &c, 2 * 1440 + 12 * 60 + 59, 16.0f);
+    CHECK(fabsf(room.get_setpoint() - 16.0f) < 0.01f, "vacation %.1f", room.get_setpoint());
+    CHECK(room.get_next_change(&ch) && ch.in_min == 1 && fabsf(ch.temp_c - 20.0f) < 0.01f, "vacation next change");
+    clk_step(room, &c, 16.0f);  // 13:00
+    CHECK(fabsf(room.get_setpoint() - 20.0f) < 0.01f, "vacation return temperature %.1f", room.get_setpoint());
+    clk_run_to(room, &c, 2 * 1440 + 14 * 60, 20.0f);
+    CHECK(fabsf(room.get_setpoint() - 17.0f) < 0.01f, "program after the return hold %.1f", room.get_setpoint());
+
+    // without a return temperature nothing changes: the older override comes back
+    room.set_override_manual(23.0f);
+    room.set_vacation(c.mono + 30u * 60u, 16.0f);
+    clk_run_to(room, &c, 2 * 1440 + 14 * 60 + 30, 16.0f);
+    CHECK(fabsf(room.get_setpoint() - 23.0f) < 0.01f, "no return temperature: override again %.1f",
+          room.get_setpoint());
+    room.clear_override();
+
+    // shorter hold from the configuration
+    SMART_THERMAL_Config cfg;
+    room.get_config(&cfg);
+    cfg.return_hold_min = 30;
+    room.set_config(cfg);
+    room.set_away_until(16, 0, 16.0f, 21.0f);
+    clk_run_to(room, &c, 2 * 1440 + 16 * 60 + 29, 20.0f);
+    CHECK(fabsf(room.get_setpoint() - 21.0f) < 0.01f, "hold 30: return temperature at 16:29");
+    clk_step(room, &c, 20.0f);
+    CHECK(fabsf(room.get_setpoint() - 17.0f) < 0.01f, "hold 30: program at 16:30 %.1f", room.get_setpoint());
+}
+
+/* learned house: day out on day 16 until 23:30 (Night 18 C), back at 21 C */
+static void test_return_physics() {
+    printf("[return temperature, learned house: day out until 23:30, back at 21 C]\n");
+    sim_opts o = base_opts();
+    o.away_day = 16;
+    o.away_ret_min = 23 * 60 + 30;
+    o.away_ret_temp = 21.0f;
+    seed_stats st = run_seeds("day out, return 21 C", o, 18.0f);
+    printf("    arrival at the return: median |err| %.2f, worst %.2f\n", st.ret_err, st.worst_ret_err);
+    CHECK(st.ret_err <= 0.6f && st.worst_ret_err <= 1.0f, "return arrival %.2f/%.2f", st.ret_err,
+          st.worst_ret_err);
+}
+
+/* room input (design §3): what the sketch passes from a probe read every 30 s */
+static void test_room_input() {
+    printf("[room input, probe read every 30 s, reference house]\n");
+    const char* names[4] = {"latest reading", "mean of 2 (1 min)", "mean of 10 (5 min)", "latest, isolated NAN"};
+    seed_stats st[4];
+    for (int i = 0; i < 4; i++) {
+        sim_opts o = base_opts();
+        o.input_mode = i;
+        st[i] = run_seeds(names[i], o, 18.0f);
+        if (i != 2) sweep_check(names[i], st[i]);  // the 5 min mean is reported, not checked
+    }
+    CHECK(st[3].arr_max <= st[0].arr_max + 0.15f, "isolated NAN: arrival %.2f vs %.2f", st[3].arr_max, st[0].arr_max);
+}
+
+/* heat source blocked (design §3): DHW priority at the start and in the middle of ON periods.
+ * The signal only keeps these minutes from being taken for an anomaly or an open window;
+ * learning is not touched (excluding the data made arrival or parameters worse). */
+static void test_heat_blocked() {
+    printf("[heat source blocked: DHW at the start and mid-ON]\n");
+    for (int c = 0; c < 3; c++) {
+        sim_opts o = base_opts();
+        float tau_h = 18.0f;
+        if (c == 2) {
+            tau_h = 5.0f;  // fast room without probes: here the DHW pauses look like anomalies
+            o.k = 1.0f / tau_h;
+            o.p = sweep_power(o.k);
+        }
+        o.dhw_mid = true;
+        o.probes = (c == 1);
+        const char* tag = (c == 0) ? "18 h" : (c == 1) ? "18 h probes" : "5 h";
+        char na[40], nb[40];
+        snprintf(na, sizeof(na), "%s, no signal", tag);
+        snprintf(nb, sizeof(nb), "%s, heat_blocked", tag);
+        seed_stats a = run_seeds(na, o, tau_h);
+        o.block_signal = true;
+        seed_stats b = run_seeds(nb, o, tau_h);
+        if (c < 2) sweep_check(nb, b);
+        CHECK(b.arr_max <= a.arr_max + 0.05f && b.anom <= a.anom, "%s: arrival %.2f vs %.2f, anomaly %d vs %d min",
+              tag, b.arr_max, a.arr_max, b.anom, a.anom);
+    }
+}
+
 int main() {
     test_schedule();
     test_overrides();
+    test_return_temp();
     test_nopre();
     test_pulse();
     test_house();
     test_v02_scenarios();
     test_sweeps();
     test_program_step();
+    test_return_physics();
+    test_room_input();
+    test_heat_blocked();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

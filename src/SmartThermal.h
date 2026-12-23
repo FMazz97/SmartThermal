@@ -64,12 +64,18 @@ class SmartThermal {
     void setOverrideUntilNext(float tempC) { _core.set_override_until_next(tempC); }
     void setOverrideFor(float tempC, uint16_t minutes) { _core.set_override_for(tempC, minutes); }
     void setOverrideManual(float tempC) { _core.set_override_manual(tempC); }
-    void setAwayUntil(uint8_t hour, uint8_t minute, float tempC) { _core.set_away_until(hour, minute, tempC); }
+    void setAwayUntil(uint8_t hour, uint8_t minute, float tempC, float returnTempC = NAN) {
+        _core.set_away_until(hour, minute, tempC, returnTempC);
+    }
     void clearOverride() { _core.clear_override(); }
     void getOverrideInfo(SMART_THERMAL_OverrideInfo* info) const { _core.get_override_info(info); }
-    void setVacation(uint32_t endMonoS, float tempC) { _core.set_vacation(endMonoS, tempC); }
+    void setVacation(uint32_t endMonoS, float tempC, float returnTempC = NAN) {
+        _core.set_vacation(endMonoS, tempC, returnTempC);
+    }
     void clearVacation() { _core.clear_vacation(); }
-    bool getVacation(uint32_t* endMonoS, float* tempC) const { return _core.get_vacation(endMonoS, tempC); }
+    bool getVacation(uint32_t* endMonoS, float* tempC, float* returnTempC = NULL) const {
+        return _core.get_vacation(endMonoS, tempC, returnTempC);
+    }
     void forceOnFor(uint16_t minutes) { _core.force_on_for(minutes); }
     void clearForce() { _core.clear_force(); }
     uint16_t getForceRemainingMin() const { return _core.get_force_remaining_min(); }

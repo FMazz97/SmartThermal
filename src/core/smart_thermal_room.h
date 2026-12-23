@@ -77,16 +77,24 @@ class smart_thermal_room {
     void set_override_for(float temp_c, uint16_t minutes);
     /** temp_c until clear_override(). */
     void set_override_manual(float temp_c);
-    /** Day out: temp_c (NAN = antifreeze) until hh:mm local, then the program (with preheat). */
-    void set_away_until(uint8_t hour, uint8_t minute, float temp_c);
+    /**
+     * Day out: temp_c (NAN = antifreeze) until hh:mm local. From the return time:
+     * return_temp_c for return_hold_min minutes (NAN = the program at once), then the
+     * program. The preheat reaches the return temperature at the return time.
+     */
+    void set_away_until(uint8_t hour, uint8_t minute, float temp_c, float return_temp_c = NAN);
     void clear_override();
     void get_override_info(SMART_THERMAL_OverrideInfo* info) const;
 
-    /** Vacation until end_mono_s (same clock as SMART_THERMAL_Time::mono_s). NAN = antifreeze. */
-    void set_vacation(uint32_t end_mono_s, float temp_c);
+    /**
+     * Vacation until end_mono_s (same clock as SMART_THERMAL_Time::mono_s), temp_c NAN =
+     * antifreeze. From the end: return_temp_c for return_hold_min minutes (NAN = the
+     * program at once). Not saved: after a reboot the sketch sets it again.
+     */
+    void set_vacation(uint32_t end_mono_s, float temp_c, float return_temp_c = NAN);
     void clear_vacation();
     /** @return true when a vacation is active; outputs may be NULL. */
-    bool get_vacation(uint32_t* end_mono_s, float* temp_c) const;
+    bool get_vacation(uint32_t* end_mono_s, float* temp_c, float* return_temp_c = NULL) const;
 
     /** Heat ON for the given minutes (1..240) whatever the temperature. */
     void force_on_for(uint16_t minutes);
@@ -183,6 +191,7 @@ class smart_thermal_room {
     bool next_change(uint16_t from_off, uint16_t horizon, uint16_t* at_off) const;
     uint16_t horizon_min() const;
     void resolve_override();
+    void start_return_override(float temp_c, uint32_t rem_s);
     void advance_timers(uint32_t dt_s);
     uint8_t decide(float t);
     bool check_preheat(float t, float s_now, float* target, uint16_t* at_off);
@@ -190,6 +199,7 @@ class smart_thermal_room {
     void refresh_predictions(float s_now);
     void flow_return_step(uint32_t dt_s);
     void water_step(uint32_t dt_s);
+    void blocked_step(uint32_t dt_s, int8_t flag);
     bool probes_ok() const;
     bool water_regime_known() const;
     float water_ref_c() const;
@@ -289,9 +299,11 @@ class smart_thermal_room {
     uint32_t _ovr_rem_s;
     bool     _ovr_pending;  /* remaining time still to be computed from the local time */
     uint16_t _ovr_away_mod;
+    float    _ovr_ret_temp; /* day out: temperature from the return time, NAN = program */
     bool     _vac_on;
     uint32_t _vac_end;
     float    _vac_temp;
+    float    _vac_ret_temp; /* temperature from the end of the vacation, NAN = program */
     uint32_t _force_rem_s;
     uint32_t _fault_s;
 
@@ -309,6 +321,9 @@ class smart_thermal_room {
     float    _flow_ema, _ret_ema;  /* ~5 min means, steadiness test */
     bool     _lm_on;        /* boiler delay measured from the flow temperature */
     float    _lm_flow0;
+    /* heat source blocked (input heat_blocked): learning hold during the block and after it */
+    bool     _blk_hold;
+    uint32_t _blk_after_s;  /* seconds since the end of the block */
 
     /* preheat latch and cached predictions */
     bool     _pre_latched;

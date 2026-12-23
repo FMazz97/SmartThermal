@@ -43,7 +43,8 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   twice as fast as usual, so a late boiler start is not taken for a window. Anomaly
   detection with a learning hold of 60-120 min depending on severity.
 - Overrides (API only): until the next switch point, for N minutes, manual, day out with
-  return time; vacation; forced ON for N minutes; a short **radiator pulse** that only
+  return time; vacation; both with an optional **return temperature** that holds for an
+  hour from the return (`return_hold_min`) and is preheated for; forced ON for N minutes; a short **radiator pulse** that only
   warms the radiators up (with flow/return probes: when the return has made 90 % of its
   rise to its learned steady value; without: when the model says the radiators are warm,
   about 15 min; 30 min cap).
@@ -54,6 +55,7 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
 - Persistence through two separate exports, program and learned model, both as text
   lines and as portable bytes with CRC: identical on AVR and ESP32, so a room can be
   copied from one board to another. You choose where to store them (EEPROM, NVS, file).
+  Overrides, day out and vacation are not saved: after a reboot your sketch sets them again.
 - Optional inputs: real heating state (another thermostat may turn the boiler on),
   flow and return temperatures, measured hydraulic power. With flow and return probes the
   library learns their steady values, measures the boiler delay and the radiator charge
@@ -138,8 +140,27 @@ in.heat_actual  = 1;      // optional: real heating state during the last minute
 in.t_flow       = 58.5f;  // optional: flow temperature at the manifold
 in.t_return     = 41.0f;  // optional: return temperature at the manifold
 in.heat_power_w = 4200;   // optional: measured hydraulic power (W), diagnostics only
+in.heat_blocked = 0;      // optional: 1 = boiler busy (hot water priority, lockout), -1 unknown
 heat = room.update(in);
 ```
+
+**Room temperature**: pass the reading of the minute, not a long average. The observer
+inside the library already filters the noise; an extra average adds delay, which the
+library learns as boiler delay and radiator power, and the house arrives cold (a 5-minute
+average: delay learned 7.5 min instead of about 4, power +23 %, arrival error 0.42 °C
+instead of 0.11). Just drop wrong values (DS18B20: 85 °C at power-up, -127 °C when
+disconnected, impossible jumps) and pass `NAN` when the minute has no valid reading, rather
+than repeating the last one. An isolated `NAN` has no effect; the sensor fault mode starts
+after 3 minutes.
+
+**Heat source blocked** (`heat_blocked`, optional): when you know the boiler gives no heat
+to the radiators although the heating is on (hot water priority, lockout), at the start or
+in the middle of a heating cycle, set it to 1. Those minutes are then not taken for an
+anomaly or an open window. Learning and prediction are not changed. Leave it unknown
+(-1, the default) unless your sketch already knows it: in normal rooms the results are the
+same with or without it; it helps fast rooms without flow/return probes, where a hot-water
+pause would otherwise look like an anomaly and pause learning. No extra hardware is worth
+adding just for it.
 
 Without probes, set the nominal flow temperature with `SMART_THERMAL_Config::t_flow_c` if
 you know it (0 = unknown): the radiator output then depends on the room temperature
@@ -181,8 +202,8 @@ reliability of each value, `Q` the hourly internal gains (°C/h).
 
 The binary exports (`export_program_bin`, `export_model_bin`) write the same fields as
 little-endian bytes with a format byte and a CRC-16: 90 bytes for the model, at most
-344 for the program (format 2). Format 1, written by v0.1, is still read, so data saved in
-EEPROM survive the update.
+344 for the program (format 2). Format 1, written by development builds before 0.1.0, is
+still read.
 
 ## Examples
 
@@ -208,8 +229,8 @@ RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocati
 virtual, no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion
 -Wsign-conversion` on AVR and on 64-bit Linux (CI).
 
-`Benchmark` on a Mega 2560 (v0.1): `update()` takes about 30 ms on average, up to 0.5 s
-(1 s with a 24 h preheat horizon) while it searches the preheat start. The call blocks for
+`Benchmark` on a Mega 2560: `update()` takes about 40 ms on average, up to 0.6 s
+(1.1 s with a 24 h preheat horizon) while it searches the preheat start. The call blocks for
 that time: size your serial receive buffers accordingly.
 
 ## Tests

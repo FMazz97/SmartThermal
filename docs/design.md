@@ -1,10 +1,14 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **v0.2 implementata** (non ancora pubblicata). Contiene la v0.1.0, il secondo giro
+> Stato: **0.1.0** (prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
+> documento indicano le fasi di sviluppo interne (primo e terzo giro di progettazione), non
+> versioni pubblicate: la 0.1.0 le contiene entrambe. Contiene il primo giro, il secondo giro
 > di progettazione (apprendimento con casa vuota §4.4 e §5.6, export portabile §12, impulso
 > "scalda termosifoni" §9.6) e il terzo giro: sonde di mandata e ritorno (§3, §4.3, §9.6),
 > stanze veloci e stima congiunta di `k`, `P`, `τ_rad` (§5), livelli senza pre-accensione
-> (§7), formato binario 2 (§12), job CI su Linux (§15).
+> (§7), formato binario 2 (§12), job CI su Linux (§15); infine, chiesti dal programma
+> principale: temperatura al rientro da vacanza e assenza (§8), indicazioni sull'ingresso
+> della temperatura e ingresso `heat_blocked` (§3).
 > Le sezioni descrivono lo stato attuale; la §17 riassume le variazioni rispetto al progetto
 > approvato, la §18 conserva la discussione e le misure del terzo giro. I punti ancora aperti
 > sono in §16.
@@ -166,6 +170,7 @@ typedef struct {
     float   t_flow;          // mandata misurata al collettore °C, NAN = n.d.
     float   heat_power_w;    // potenza idraulica misurata W (mandata, ritorno, portata), NAN = n.d.
     float   t_return;        // ritorno misurato al collettore °C, NAN = n.d.
+    int8_t  heat_blocked;    // 1 = caldaia bloccata (acqua sanitaria...), 0 = no, -1 = sconosciuto
 } SMART_THERMAL_Inputs;
 // smart_thermal_make_inputs(time, t_room, t_ext) imposta i campi opzionali a "non disponibile".
 
@@ -173,6 +178,53 @@ uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in);   // 1 = ON,
 ```
 
 - La chiamata è prevista **ogni 60 s**, ma è tollerante a intervalli irregolari.
+- **Temperatura della stanza**: va passata la lettura del minuto, senza medie lunghe. Il
+  filtro contro il rumore è già l'osservatore (§4.3): una media in più aggiunge ritardo, che
+  la libreria impara come ritardo della caldaia e come potenza, e la casa arriva fredda. Il
+  programma deve solo scartare i valori sbagliati (per il DS18B20: 85 °C all'accensione,
+  −127 °C scollegato, salti impossibili) e passare `NAN` quando nel minuto non ha una lettura
+  valida, invece di ripetere l'ultima: con `NAN` la libreria sa che il dato manca, con un
+  valore fermo imparerebbe da una temperatura falsa. Un `NAN` isolato non ha effetti: alla
+  lettura successiva osservatore e apprendimento integrano anche i minuti saltati; `FAULT`
+  scatta dopo 3 min (§10). Misure (test nativo, sonda letta ogni 30 s, casa di riferimento,
+  mediana di 8 semi):
+
+  | Ingresso | Arrivo medio / max | `P` (vero 3,2) | `L` (vero 3) |
+  | :--- | :--- | :--- | :--- |
+  | ultima lettura | 0,11 / 0,32 °C | 3,23 | 4,3 min |
+  | media delle 2 letture del minuto | 0,09 / 0,29 °C | 3,31 | 4,9 min |
+  | media di 10 letture (5 min) | **0,42 / 0,74 °C** | **3,96** | **7,5 min** |
+  | ultima lettura, `NAN` isolati | 0,13 / 0,28 °C | 3,24 | 4,2 min |
+
+  La media di 5 minuti esce dai criteri di §5.7; le altre tre li rispettano.
+- **Fonte di calore bloccata** `heat_blocked`: `1` = la caldaia in questo minuto non dà
+  calore ai termosifoni anche se il comando è ON (priorità all'acqua sanitaria, blocco della
+  caldaia, qualunque motivo), `0` = no, `-1` = sconosciuto (default di
+  `smart_thermal_make_inputs`). Vale in qualunque momento, all'avvio del comando o a metà di
+  un'accensione. Serve **solo a non scambiare il blocco per un'anomalia**: nei minuti
+  bloccati e nel transitorio che segue (con le sonde e la mandata a regime appresa: finché la
+  mandata non torna entro 5 °C da `Tf_reg`, la stessa soglia che riconosce l'acqua sanitaria,
+  al massimo 30 min; altrimenti 10 min):
+  - niente rilevamento di anomalie e di finestra aperta (la stanza che rallenta è spiegata),
+    quindi niente sospensione dell'apprendimento di 60–120 min;
+  - con le sonde, campioni di mandata e ritorno a regime e taratura di "termosifoni caldi"
+    scartati.
+
+  L'apprendimento di `k`, `P`, `τ_rad` e `L` non cambia, e nemmeno osservatore, previsione e
+  uscita. Escludere anche quei dati è stato provato e peggiora (mediana di 8 semi, casa di
+  riferimento con acqua sanitaria all'avvio nel 20 % delle accensioni e a metà accensione):
+  togliendo i campioni di `L`, `L` torna al vero (3,2 min invece di 4,4) ma la pre-accensione
+  non copre più i ritardi dell'acqua sanitaria, che sono reali, e l'arrivo massimo sale da
+  0,46 a 0,55 °C (con le sonde da 0,38 a 0,77, fuori dai criteri); tenendo `L` ma togliendo i
+  dati per `k`, `P`, `τ_rad`, i parametri peggiorano (`1/k` 19,1 h, `τ_rad` 30 min). Con la
+  sola esclusione delle anomalie la casa di riferimento resta identica (lì l'acqua sanitaria
+  non ne provoca) e in una stanza da 5 h senza sonde i minuti di anomalia si dimezzano
+  (3395 → 1558). Senza questo ingresso tutto resta come oggi: i ritardi dell'acqua sanitaria
+  finiscono nella dispersione di `L` e, con le sonde, nella carica misurata.
+
+  **Indicazione d'uso**: facoltativo, default `-1`. Va passato solo se il programma lo
+  conosce già: nelle stanze normali i risultati sono identici con e senza; aiuta le stanze
+  veloci senza sonde. Non vale la pena aggiungere hardware solo per ricavarlo.
 - `heat_actual` predispone il multi-zona (§13). Con `-1` la stanza assume che il
   riscaldamento segua la propria uscita. Quando un altro termostato (es. il bagno) accende
   i termosifoni e lo si sa, il modello usa il dato reale per l'apprendimento.
@@ -522,6 +574,8 @@ vacanza  >  override  >  programma settimanale        poi    max(·, antigelo 5 
 
 Le funzioni di previsione (pre-accensione, spegnimento anticipato, blocco delle
 accensioni brevi) vedono così anche il rientro dalla vacanza e la fine di un override.
+Con una temperatura al rientro (§8) la vacanza e l'assenza continuano per `return_hold_min`
+dopo l'ora di rientro, a quella temperatura.
 Per calcolare giorno e minuto di un istante futuro si somma un delta all'ora locale
 corrente; un cambio d'ora legale dentro l'orizzonte viene ignorato, con errore massimo
 di 1 h solo in quelle due notti.
@@ -728,6 +782,27 @@ void clear_vacation();
     alle 18:30"). Se è già passata, vale per il giorno dopo;
   - durante l'assenza il profilo degli apporti interni non viene appreso (§4.4), ma i
     dati notturni pesano di più per il modello (§5.6). Lo stesso vale per la vacanza.
+- **Temperatura al rientro**:
+  `set_vacation(end_mono_s, temp_c, return_temp_c = NAN)` e
+  `set_away_until(hour, minute, temp_c, return_temp_c = NAN)`; le chiamate esistenti non
+  cambiano (parametro di default, anche nella facade).
+  - Con `return_temp_c` valida, all'ora del rientro vacanza o assenza diventano un override
+    a tempo (`set_override_for`) a `return_temp_c` per `return_hold_min` minuti (default 60,
+    §14), poi riprende il programma. Copre il riscaldamento fino alla temperatura e ci resta
+    un po', senza esagerare.
+  - `S(t)` (§6.1) contiene già quell'ora: la pre-accensione fa trovare la casa a
+    `return_temp_c − margine di arrivo` all'ora del rientro.
+  - Vale in entrambe le direzioni (anche più bassa del programma) e sopra il programma per
+    tutta l'ora, anche se nel frattempo cade un punto di cambio.
+  - Il tratto di rientro dopo una vacanza fa parte della vacanza: vale anche sopra un
+    override impostato prima (vacanza > override > programma resta vero).
+  - `NAN` = comportamento attuale: al rientro riprende il programma.
+  - `get_vacation(&end, &temp, &return_temp)` (terzo puntatore facoltativo) e
+    `SMART_THERMAL_OverrideInfo::return_temp_c` (durante l'assenza) la restituiscono; dopo
+    il rientro `get_override_info()` mostra l'override a tempo.
+  - Dall'ora del rientro la casa non è più vuota: il profilo degli apporti riprende (§4.4).
+- **Persistenza**: vacanza, assenza e override (compresa `return_temp_c`) non vengono
+  salvati dalla libreria; dopo un riavvio li reimposta il programma principale.
 - Tutti gli override sono **solo API**: i comandi testuali o remoti li costruisce il codice
   esterno.
 
@@ -985,8 +1060,9 @@ condividono la caldaia e il circuito.
 | `pulse_timeout_min` | 30 | timeout di sicurezza dell'impulso (max 60) |
 | `init_pulse_hcut` | 0,33 | carica iniziale "termosifoni caldi" (≈ 15 min con i parametri iniziali) |
 | parametri iniziali `k, P, τ_rad, L` | §4.1 | sovrascrivibili prima dell'apprendimento |
+| `return_hold_min` | 60 | durata dell'override a tempo al rientro da vacanza o assenza con `return_temp_c` (§8), 1–240 |
 
-La v0.2 non aggiunge campi di configurazione: soglie e costanti del terzo giro (limiti di
+Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (limiti di
 `1/k` e `P`, candidati di `τ_rad`, durata degli eventi, condizioni delle sonde) sono interne.
 
 ---
@@ -1020,6 +1096,10 @@ La v0.2 non aggiunge campi di configurazione: soglie e costanti del terzo giro (
   scansioni di §5.7 e cambi di programma 15 → 20 °C, con i criteri di accettazione come
   verifiche nel campo supportato: ogni caso verificato gira con 8 semi casuali, criteri
   sulla mediana più un limite sul caso peggiore (§5.7). 163 verifiche, circa 10 s.
+  In più: temperatura al rientro (API: assenza e vacanza, pre-accensione, ripresa del
+  programma dopo `return_hold_min`, override precedente; casa appresa: rientro alle 23:30 a
+  21 °C dopo una giornata a 16 °C, errore mediano 0,13 °C, peggiore 0,34 °C su 8 semi);
+  ingresso della temperatura (tabella in §3); `heat_blocked` (§3). 210 verifiche, circa 25 s.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1131,7 +1211,8 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 | File | `smart_thermal_room`, `smart_thermal_schedule` | core diviso in 8 `.cpp` (§1.1), stesse classi |
 | Persistenza | blob `SMART_THERMAL_Params` / `SMART_THERMAL_Program` con magic e versione, dipendenti dalla piattaforma | testo tollerante senza versione + binario portabile con byte di formato (§12); `SMART_THERMAL_Params`, `export_params()`, `import_params()` rimossi |
 | Casa vuota | profilo `q` escluso dall'apprendimento | in più: `q_prior = 0`, notte con `q` ≈ 0 e dati pesati × 1,5 (§5.6) |
-| Override | forzatura, override di setpoint, assenza, vacanza | in più l'impulso "scalda termosifoni" (§9.6) e l'ingresso `t_return` |
+| Override | forzatura, override di setpoint, assenza, vacanza | in più l'impulso "scalda termosifoni" (§9.6) e l'ingresso `t_return`; temperatura al rientro da vacanza e assenza (§8) |
+| Fonte di calore bloccata | proposta: escludere i minuti bloccati anche dalla stima di `L` | solo niente anomalie e finestra: escludere i dati peggiorava arrivo o parametri (§3) |
 | Sonde (v0.2) | potenza misurata come "porta aperta" per `h` | temperatura dell'acqua (mandata e ritorno) come seconda misura della carica; la potenza resta solo diagnostica (§3, §4.3) |
 | Stanze veloci (v0.2) | limite di `1/k` da 3 a 1 h | 2 h, e `P` massimo da 10 a 20 °C/h; tolleranze legate alla fiducia, tratti con la curva fisica, identificazione per evento con termosifoni virtuali sempre simulati (§5.7) |
 | Profilo `q` (v0.2) | — | appreso solo con `k` e `τ_rad` affidabili (§4.4) |
