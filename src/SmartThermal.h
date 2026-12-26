@@ -61,20 +61,23 @@ class SmartThermal {
 #endif
 
     /* overrides, vacation, force */
-    void setOverrideUntilNext(float tempC) { _core.set_override_until_next(tempC); }
-    void setOverrideFor(float tempC, uint16_t minutes) { _core.set_override_for(tempC, minutes); }
-    void setOverrideManual(float tempC) { _core.set_override_manual(tempC); }
-    void setAwayUntil(uint8_t hour, uint8_t minute, float tempC, float returnTempC = NAN) {
-        _core.set_away_until(hour, minute, tempC, returnTempC);
+    bool setOverrideUntilNext(SMART_THERMAL_Setpoint sp) { return _core.set_override_until_next(sp); }
+    bool setOverrideFor(SMART_THERMAL_Setpoint sp, uint16_t minutes) { return _core.set_override_for(sp, minutes); }
+    bool setOverrideManual(SMART_THERMAL_Setpoint sp) { return _core.set_override_manual(sp); }
+    bool setAwayUntil(uint8_t hour, uint8_t minute, SMART_THERMAL_Setpoint sp,
+                      SMART_THERMAL_Setpoint returnSp = SMART_THERMAL_Setpoint(NAN)) {
+        return _core.set_away_until(hour, minute, sp, returnSp);
     }
     void clearOverride() { _core.clear_override(); }
     void getOverrideInfo(SMART_THERMAL_OverrideInfo* info) const { _core.get_override_info(info); }
-    void setVacation(uint32_t endMonoS, float tempC, float returnTempC = NAN) {
-        _core.set_vacation(endMonoS, tempC, returnTempC);
+    bool setVacation(uint32_t endMonoS, SMART_THERMAL_Setpoint sp,
+                     SMART_THERMAL_Setpoint returnSp = SMART_THERMAL_Setpoint(NAN)) {
+        return _core.set_vacation(endMonoS, sp, returnSp);
     }
     void clearVacation() { _core.clear_vacation(); }
-    bool getVacation(uint32_t* endMonoS, float* tempC, float* returnTempC = NULL) const {
-        return _core.get_vacation(endMonoS, tempC, returnTempC);
+    bool getVacation(uint32_t* endMonoS, float* tempC, float* returnTempC = NULL, uint8_t* level = NULL,
+                     uint8_t* returnLevel = NULL) const {
+        return _core.get_vacation(endMonoS, tempC, returnTempC, level, returnLevel);
     }
     void forceOnFor(uint16_t minutes) { _core.force_on_for(minutes); }
     void clearForce() { _core.clear_force(); }

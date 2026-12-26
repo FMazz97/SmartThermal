@@ -191,7 +191,22 @@ typedef struct {
     float    temp_c;        /**< override temperature (NAN = antifreeze only) */
     uint16_t remaining_min; /**< 0xFFFF = until cleared or until the next switch point */
     float    return_temp_c; /**< day out: temperature from the return time, NAN = program */
+    uint8_t  level;         /**< program level of temp_c, SMART_THERMAL_LEVEL_OFF = a temperature */
+    uint8_t  return_level;  /**< program level of return_temp_c, SMART_THERMAL_LEVEL_OFF = none */
 } SMART_THERMAL_OverrideInfo;
+
+/**
+ * Temperature or program level for overrides, day out and vacation (design §8). Built
+ * implicitly from a temperature in °C (NAN = antifreeze; for a return temperature NAN =
+ * the program) or from a level name ("OFF" = antifreeze). A level stays linked: if its
+ * temperature changes, the override follows. The name is read during the call only.
+ */
+struct SMART_THERMAL_Setpoint {
+    float       temp_c;
+    const char* level;
+    SMART_THERMAL_Setpoint(float t) : temp_c(t), level(NULL) {}
+    SMART_THERMAL_Setpoint(const char* name) : temp_c(NAN), level(name) {}
+};
 
 /* ------------------------------------------------------------------------- */
 /* Configuration                                                              */

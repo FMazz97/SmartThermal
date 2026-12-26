@@ -11,7 +11,8 @@ self-learning thermal model of the room, and uses it to:
   `setpoint - 0.5 °C` (configurable), taking into account how fast the room cools, the
   temperature gap and the outdoor temperature;
 - **stop heating early** before the residual heat of the radiators pushes the room over
-  the setpoint;
+  the setpoint, and **not start** while that heat is still enough: switch-on and switch-off
+  read the same prediction, so there are no short heating bursts;
 - **stop before a lower period** when the stored heat is enough, and avoid short
   heating bursts just before it;
 - **learn continuously** with reliability weights: a smooth night cooling counts fully,
@@ -44,7 +45,9 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   detection with a learning hold of 60-120 min depending on severity.
 - Overrides (API only): until the next switch point, for N minutes, manual, day out with
   return time; vacation; both with an optional **return temperature** that holds for an
-  hour from the return (`return_hold_min`) and is preheated for; forced ON for N minutes; a short **radiator pulse** that only
+  hour from the return (`return_hold_min`) and is preheated for. Every temperature may also
+  be a **level of the program**, kept linked if its temperature changes:
+  `setOverrideFor("Comfort", 60)`, `setAwayUntil(18, 30, 16.0f, "Comfort")`; forced ON for N minutes; a short **radiator pulse** that only
   warms the radiators up (with flow/return probes: when the return has made 90 % of its
   rise to its learned steady value; without: when the model says the radiators are warm,
   about 15 min; 30 min cap).
@@ -229,8 +232,8 @@ RAM of their own (buffers are yours). The core is plain C++ (no dynamic allocati
 virtual, no exceptions) and builds warning-free with `-Wall -Wextra -Wconversion
 -Wsign-conversion` on AVR and on 64-bit Linux (CI).
 
-`Benchmark` on a Mega 2560: `update()` takes about 40 ms on average, up to 0.6 s
-(1.1 s with a 24 h preheat horizon) while it searches the preheat start. The call blocks for
+`Benchmark` on a Mega 2560: `update()` takes about 50 ms on average, up to 0.6 s
+(1 s with a 24 h preheat horizon) while it searches the preheat start. The call blocks for
 that time: size your serial receive buffers accordingly.
 
 ## Tests

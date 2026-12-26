@@ -1,5 +1,5 @@
 name: "smart_thermal"
-version: "0.1.0"
+version: "0.2.0"
 description: "Predictive room heating controller for on/off radiator systems: weekly schedule, self-learning thermal model, optimal preheat start and early stop against radiator overshoot."
 url: "https://github.com/FMazz97/SmartThermal"
 repository: "https://github.com/FMazz97/SmartThermal.git"

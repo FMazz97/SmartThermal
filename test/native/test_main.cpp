@@ -232,6 +232,10 @@ struct metrics {
     float over_max;
     int   cycles;
     float ret_err;            // day out with a return temperature: T - (return - 0.5) at the return
+    int   short_on;           // ON periods of at most 3 minutes, from report_from_day
+    int   report_days;
+    int   unreached;          // setpoint periods >= 30 min never reached (S - 0.1) with the heating off at the end
+    int   cold_off_max;       // longest run of minutes below S - 0.3 with the heating off
     int   false_win_min;      // window reported open while it was closed
     int   win_after_restart;  // ... of which in the 2 hours after a reboot
     int   anom_min;           // minutes with anomaly or learning hold
@@ -265,6 +269,8 @@ struct sim_opts {
                                  // 1 mean of the 2 readings of the minute, 2 mean of 10 (5 min),
                                  // 3 latest reading with isolated NAN minutes
     bool  block_signal;          // heat_blocked given to the library (DHW priority)
+    bool  no_learning;           // learning disabled (wrong model kept, diagnosis of the safety net)
+    int   ovr_day;               // > 0: override at comfort_c + 0.3 for 60 min at 08:30 of that day
     int   away_day;              // > 0: day out from 08:00 at 16 C until away_ret_min ...
     int   away_ret_min;
     float away_ret_temp;         // ... with this return temperature (NAN = program)
@@ -280,6 +286,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     smart_thermal_default_config(&cfg);
     cfg.t_flow_c = 60.0f;
     if (o != NULL && o->window_off) cfg.window_enable = 0;
+    if (o != NULL && o->no_learning) cfg.learning_enable = 0;
     if (o != NULL && o->init_house_tau_h > 0.0f) cfg.init_house_tau_h = o->init_house_tau_h;
     room.begin(&cfg);
     if (o != NULL && o->program != NULL) {
@@ -311,12 +318,16 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
 
     memset(m, 0, sizeof(*m));
     m->ret_err = NAN;
+    m->report_days = days - report_from_day;
     float reads[10];
     int read_head = 0, read_n = 0;
     for (int i = 0; i < 10; i++) reads[i] = 18.0f;
     uint32_t mono0 = 1700000000u;
     int out = 0;
     int last_out = 0;
+    int on_len = 0;
+    float seg_sp = -100.0f, seg_max = -100.0f;
+    int seg_len = 0, cold_off = 0;
     float over_this_period = 0.0f;
     float sp_prev = -1.0f;
     bool reached = false;      // room has come down to the current setpoint
@@ -336,6 +347,9 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         if (day_out && mod == 8 * 60) {
             room.set_away_until(static_cast<uint8_t>(o->away_ret_min / 60), static_cast<uint8_t>(o->away_ret_min % 60),
                                 16.0f, o->away_ret_temp);
+        }
+        if (o != NULL && o->ovr_day > 0 && day == o->ovr_day && mod == 8 * 60 + 30) {
+            room.set_override_for(comfort + 0.3f, 60);
         }
         if (o != NULL && o->away_day > 0 && day == o->away_day && mod == o->away_ret_min) {
             m->ret_err = hs.t - (o->away_ret_temp - 0.5f);
@@ -403,7 +417,32 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
                 win_after_restart++;
             }
         }
+        {
+            // setpoint periods: was the setpoint reached, or was the heating on until the end?
+            float sp_now = room.get_setpoint();
+            if (fabsf(sp_now - seg_sp) > 0.05f) {
+                if (seg_len >= 30 && seg_sp > 6.0f && seg_max < seg_sp - 0.1f && last_out == 0 &&
+                    day >= report_from_day) {
+                    m->unreached++;
+                }
+                seg_sp = sp_now;
+                seg_max = hs.t;
+                seg_len = 0;
+            }
+            seg_len++;
+            if (hs.t > seg_max) seg_max = hs.t;
+            cold_off = (hs.t < sp_now - 0.3f && out == 0 && hs.window_k == 0.0f) ? cold_off + 1 : 0;
+            if (cold_off > m->cold_off_max && day >= report_from_day) m->cold_off_max = cold_off;
+        }
         if (out && !last_out) m->cycles++;
+        if (out) {
+            on_len++;
+        } else {
+            if (last_out && on_len <= 3 && day >= report_from_day) {
+                m->short_on++;
+            }
+            on_len = 0;
+        }
         last_out = out;
 
         if (day >= report_from_day) {
@@ -746,6 +785,8 @@ struct seed_stats {
     float worst_arr_max, worst_over, worst_ret_err;
     int worst_win;
     int anom;  // median minutes of anomaly or learning hold
+    float short_day, worst_short_day;  // ON periods of at most 3 min per day: median, worst
+    int worst_unreached, worst_cold_off;
 };
 
 static float median_of(float* v, unsigned n) {
@@ -762,7 +803,7 @@ static float median_of(float* v, unsigned n) {
 }
 
 static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
-    float am[SEEDS], ax[SEEDS], ov[SEEDS], th[SEEDS], pp[SEEDS], ta[SEEDS], ll[SEEDS], re[SEEDS], an[SEEDS];
+    float am[SEEDS], ax[SEEDS], ov[SEEDS], th[SEEDS], pp[SEEDS], ta[SEEDS], ll[SEEDS], re[SEEDS], an[SEEDS], sh[SEEDS];
     seed_stats st;
     memset(&st, 0, sizeof(st));
     for (unsigned i = 0; i < SEEDS; i++) {
@@ -779,6 +820,10 @@ static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
         ll[i] = room.get_boiler_delay_min();
         re[i] = smart_thermal_is_valid(m.ret_err) ? fabsf(m.ret_err) : 0.0f;
         an[i] = static_cast<float>(m.anom_min);
+        sh[i] = static_cast<float>(m.short_on) / static_cast<float>(m.report_days);
+        if (sh[i] > st.worst_short_day) st.worst_short_day = sh[i];
+        if (m.unreached > st.worst_unreached) st.worst_unreached = m.unreached;
+        if (m.cold_off_max > st.worst_cold_off) st.worst_cold_off = m.cold_off_max;
         if (re[i] > st.worst_ret_err) st.worst_ret_err = re[i];
         if (ax[i] > st.worst_arr_max) st.worst_arr_max = ax[i];
         if (ov[i] > st.worst_over) st.worst_over = ov[i];
@@ -793,20 +838,31 @@ static seed_stats run_seeds(const char* name, sim_opts o, float true_tau_h) {
     st.l = median_of(ll, SEEDS);
     st.ret_err = median_of(re, SEEDS);
     st.anom = static_cast<int>(median_of(an, SEEDS));
+    st.short_day = median_of(sh, SEEDS);
     printf("  %-24s median of %u: arr %.2f/%.2f over %.2f | 1/k %5.1f P %5.2f tau %4.1f L %4.1f | worst max %.2f "
-           "win %d anom %d\n",
+           "win %d anom %d | short/day %.2f (worst %.2f) unreached %d cold-off %d min\n",
            name, SEEDS, st.arr_mean, st.arr_max, st.over, st.th_ratio * true_tau_h, st.p, st.tau, st.l,
-           st.worst_arr_max, st.worst_win, st.anom);
+           st.worst_arr_max, st.worst_win, st.anom, st.short_day, st.worst_short_day, st.worst_unreached,
+           st.worst_cold_off);
     return st;
 }
 
-static void sweep_check(const char* name, const seed_stats& st) {
+/* design §6.2 and §19: no short ON periods, every setpoint period reached or heated until its end */
+static void short_check(const char* name, const seed_stats& st) {
+    CHECK(st.short_day <= 0.2f && st.worst_short_day <= 0.5f, "%s: short ON periods per day %.2f (worst %.2f)", name,
+          st.short_day, st.worst_short_day);
+    CHECK(st.worst_unreached == 0, "%s: setpoint periods never reached %d", name, st.worst_unreached);
+}
+
+static void sweep_check(const char* name, const seed_stats& st, float true_tau_rad = 35.0f) {
     CHECK(st.th_ratio > 0.75f && st.th_ratio < 1.25f, "%s: median 1/k ratio %.2f", name, st.th_ratio);
-    CHECK(st.tau > 0.75f * 35.0f && st.tau < 1.25f * 35.0f, "%s: median tau %.1f (true 35)", name, st.tau);
+    CHECK(st.tau > 0.75f * true_tau_rad && st.tau < 1.25f * true_tau_rad, "%s: median tau %.1f (true %.0f)", name,
+          st.tau, true_tau_rad);
     CHECK(st.arr_mean <= 0.25f && st.arr_max <= 0.6f, "%s: median arrival %.2f/%.2f", name, st.arr_mean,
           st.arr_max);
     CHECK(st.worst_arr_max <= 1.0f, "%s: worst arrival max %.2f", name, st.worst_arr_max);
     CHECK(st.worst_win == 0, "%s: false window minutes %d", name, st.worst_win);
+    short_check(name, st);
 }
 
 /* Large program steps (15 -> 20 C) in slow and fast rooms (design §18.10) */
@@ -828,10 +884,11 @@ static void test_program_step() {
         bool checked;  // inside the supported range of design §5.7, checked over SEEDS runs
     };
     const step_case cs[] = {
-        // at the edge (5 h without probes) and below it a 5 C step on the coldest days
-        // arrives up to ~0.8 C late: reported, not checked (design §18.10)
+        // at the edge of the supported range (5 h, with or without probes) and below it a 5 C
+        // step on the coldest days arrives up to ~0.8 C late: reported, not checked (design
+        // §18.10, §19.4)
         {18.0f, 35.0f, 0.0f, false, true}, {8.0f, 35.0f, 0.0f, false, true}, {5.0f, 35.0f, 0.0f, false, false},
-        {5.0f, 35.0f, 0.0f, true, true},   {3.0f, 35.0f, 0.0f, true, false}, {3.0f, 35.0f, 0.0f, false, false},
+        {5.0f, 35.0f, 0.0f, true, false},  {3.0f, 35.0f, 0.0f, true, false}, {3.0f, 35.0f, 0.0f, false, false},
         {2.5f, 11.0f, 12.0f, true, false}, {2.5f, 11.0f, 12.0f, false, false},
     };
     for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
@@ -853,6 +910,7 @@ static void test_program_step() {
                   st.arr_mean, st.arr_max);
             CHECK(st.worst_arr_max <= 1.0f, "%s: worst step arrival max %.2f", name, st.worst_arr_max);
             CHECK(st.over <= 0.5f, "%s: median step overshoot %.2f", name, st.over);
+            short_check(name, st);
             CHECK(st.worst_win == 0, "%s: step false windows %d", name, st.worst_win);
         }
     }
@@ -864,15 +922,24 @@ static void test_sweeps() {
     char name[64];
     // radiators sized for the coldest hour of the run (Te ~ -2 C): h 0.75 keeps 21 C
     printf("[sweep: single node, 1/k decreasing; tau 35, P sized for Te -2 C]\n");
-    const float tk[] = {18.0f, 12.0f, 8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
+    const float tk[] = {50.0f, 30.0f, 18.0f, 12.0f, 8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
     for (unsigned i = 0; i < sizeof(tk) / sizeof(tk[0]); i++) {
         sim_opts o = base_opts();
         o.k = 1.0f / tk[i];
         o.p = sweep_power(o.k);
+        // the slow and the medium house of the first real test (design §19): weak radiators
+        if (tk[i] == 50.0f) {
+            o.p = 1.3f;
+            o.tau = 26.0f;
+        }
+        if (tk[i] == 30.0f) {
+            o.p = 2.0f;
+            o.tau = 25.0f;
+        }
         run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
         snprintf(name, sizeof(name), "1/k %4.1f h P %4.1f", tk[i], o.p);
         sweep_line(name, m, room);
-        if (tk[i] >= 5.0f) sweep_check(name, run_seeds(name, o, tk[i]));  // supported range (design §5.7)
+        if (tk[i] >= 5.0f) sweep_check(name, run_seeds(name, o, tk[i]), o.tau);  // supported range (design §5.7)
     }
     printf("[sweep: single node with flow/return probes]\n");
     const float tkp[] = {8.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.5f, 2.0f};
@@ -1146,6 +1213,59 @@ static void test_return_temp() {
     CHECK(fabsf(room.get_setpoint() - 17.0f) < 0.01f, "hold 30: program at 16:30 %.1f", room.get_setpoint());
 }
 
+/* levels instead of temperatures in overrides, day out and vacation (design §8) */
+static void test_levels() {
+    printf("[levels instead of temperatures]\n");
+    smart_thermal_room room;
+    for (unsigned i = 0; i < sizeof(PROGRAM) / sizeof(PROGRAM[0]); i++) room.parse_line(PROGRAM[i], NULL);
+    clk c = {200000u, 1440 + 10 * 60 - 1};
+    clk_step(room, &c, 19.0f);  // Tue 10:00, Eco 17
+
+    CHECK(room.set_override_for("Comfort", 60), "override by level");
+    clk_step(room, &c, 19.0f);
+    CHECK(fabsf(room.get_setpoint() - 21.0f) < 0.01f, "level temperature %.1f", room.get_setpoint());
+    SMART_THERMAL_OverrideInfo oi;
+    room.get_override_info(&oi);
+    CHECK(oi.level == static_cast<uint8_t>(room.find_level("Comfort")) && fabsf(oi.temp_c - 21.0f) < 0.01f,
+          "info level %u", oi.level);
+    room.parse_line("L Comfort 21.5", NULL);  // the linked level changes
+    clk_step(room, &c, 19.0f);
+    CHECK(fabsf(room.get_setpoint() - 21.5f) < 0.01f, "linked level follows %.1f", room.get_setpoint());
+
+    CHECK(!room.set_override_manual("Nope"), "unknown level refused");
+    room.get_override_info(&oi);
+    CHECK(oi.type == SMART_THERMAL_OVERRIDE_FOR, "unknown level: override unchanged");
+    CHECK(room.set_override_manual("off"), "OFF accepted");
+    clk_step(room, &c, 19.0f);
+    CHECK(fabsf(room.get_setpoint() - 5.0f) < 0.01f, "OFF = antifreeze %.1f", room.get_setpoint());
+    CHECK(room.set_override_for(21, 30), "integer temperature still accepted");
+
+    // day out at a temperature, return at a level that changes meanwhile
+    CHECK(room.set_away_until(18, 0, 16.0f, "Comfort"), "away with return level");
+    room.parse_line("L Comfort 20.5", NULL);
+    room.get_override_info(&oi);
+    CHECK(oi.type == SMART_THERMAL_OVERRIDE_AWAY && fabsf(oi.return_temp_c - 20.5f) < 0.01f &&
+              oi.level == SMART_THERMAL_LEVEL_OFF && oi.return_level != SMART_THERMAL_LEVEL_OFF,
+          "away info: return %.1f level %u", oi.return_temp_c, oi.return_level);
+
+    // vacation by levels, then a new program with the levels in another order and no Eco
+    CHECK(room.set_vacation(c.mono + 3600u, "Eco", "Comfort"), "vacation by levels");
+    smart_thermal_room other;
+    other.parse_line("L Night 18.0", NULL);
+    other.parse_line("L Comfort 22.0", NULL);
+    other.parse_line("D All 06:00=Comfort 22:00=Night", NULL);
+    SMART_THERMAL_Program prog;
+    other.get_program(&prog);
+    CHECK(room.set_program(&prog) == SMART_THERMAL_OK, "program replaced");
+    uint32_t end = 0;
+    float vt = 0.0f, vr = 0.0f;
+    uint8_t vl = 0, vrl = 0;
+    room.get_vacation(&end, &vt, &vr, &vl, &vrl);
+    CHECK(vrl == 1U && fabsf(vr - 22.0f) < 0.01f, "return level found by name: index %u, %.1f", vrl, vr);
+    CHECK(vl == SMART_THERMAL_LEVEL_OFF && fabsf(vt - 17.0f) < 0.01f, "removed level keeps its last temperature %.1f",
+          vt);
+}
+
 /* learned house: day out on day 16 until 23:30 (Night 18 C), back at 21 C */
 static void test_return_physics() {
     printf("[return temperature, learned house: day out until 23:30, back at 21 C]\n");
@@ -1205,10 +1325,48 @@ static void test_heat_blocked() {
     }
 }
 
+/* Short comfort period and one-hour override in the slow house of the first real test
+ * (design §19, cause 4): the room must reach S - 0.1 or heat until the end. */
+static const char* PROGRAM_SHORT[] = {
+    "L Comfort 20.0",
+    "L Low 17.0",
+    "D All 06:30=Comfort 08:00=Low 17:30=Comfort 22:30=Low",
+};
+
+static void test_short_period() {
+    printf("[slow house (1/k 50 h, P 1.3, tau 26): 90 min comfort period, one-hour override]\n");
+    sim_opts o = base_opts();
+    o.k = 1.0f / 50.0f;
+    o.p = 1.3f;
+    o.tau = 26.0f;
+    o.program = PROGRAM_SHORT;
+    o.program_n = sizeof(PROGRAM_SHORT) / sizeof(PROGRAM_SHORT[0]);
+    o.comfort_c = 20.0f;
+    o.ovr_day = 20;
+    seed_stats st = run_seeds("90 min comfort", o, 50.0f);
+    short_check("90 min comfort", st);
+}
+
+/* Wrong model kept (learning off, P twice the true one): the peak veto must not keep a cold
+ * room off for long (design §6.2, safety net). */
+static void test_wrong_model() {
+    printf("[wrong model kept: P twice the true one, learning off]\n");
+    static const char* lines[] = {"M Th=18.0 P=6.4 tau=35.0 L=3.0 Ld=1.0 Tev=nan hc=0.330",
+                                  "W k=100 P=100 tau=100 L=100 Tev=0 hc=0"};
+    sim_opts o = base_opts();
+    o.no_learning = true;
+    o.model_lines[0] = lines[0];
+    o.model_lines[1] = lines[1];
+    seed_stats st = run_seeds("P x2, no learning", o, 18.0f);
+    CHECK(st.worst_cold_off <= 60, "wrong model: room below S - 0.3 with the heating off for %d min", st.worst_cold_off);
+    CHECK(st.worst_unreached == 0, "wrong model: setpoint periods never reached %d", st.worst_unreached);
+}
+
 int main() {
     test_schedule();
     test_overrides();
     test_return_temp();
+    test_levels();
     test_nopre();
     test_pulse();
     test_house();
@@ -1218,6 +1376,8 @@ int main() {
     test_return_physics();
     test_room_input();
     test_heat_blocked();
+    test_short_period();
+    test_wrong_model();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

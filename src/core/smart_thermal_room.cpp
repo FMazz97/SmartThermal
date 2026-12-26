@@ -14,6 +14,12 @@ static float st_max0(float v) { return (v > 0.0f) ? v : 0.0f; }
 static const uint32_t ST_MAX_GAP_S = static_cast<uint32_t>(900);      /* larger steps are discontinuities */
 static const uint32_t ST_PRED_REFRESH_S = static_cast<uint32_t>(300); /* cached predictions refresh period */
 static const uint16_t ST_COAST_HORIZON = 240U;   /* look-ahead for the end-of-period stop */
+/* hysteresis between "OFF when the peak reaches hi" and "no ON while the peak is above hi"
+ * (design §6.2, delta), and the room drop below which the peak veto no longer holds */
+static const float ST_PEAK_GAP_C = 0.05f;
+static const float ST_PEAK_SAFETY_C = 0.2f;
+/* a preheat starts only if heating now raises the room at the change time at least this much */
+static const float ST_PRE_GAIN_C = 0.05f;
 static const uint16_t ST_SAFETY_HORIZON = 1440U; /* preheat safety cap, 24 h */
 
 smart_thermal_room::smart_thermal_room() {
@@ -75,15 +81,15 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
     _af_latched = false;
 
     _ovr_type = SMART_THERMAL_OVERRIDE_NONE;
-    _ovr_temp = NAN;
     _ovr_rem_s = 0;
     _ovr_pending = false;
     _ovr_away_mod = 0;
-    _ovr_ret_temp = NAN;
+    link_set(&_ovr_sp, SMART_THERMAL_Setpoint(NAN), false);
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _vac_on = false;
     _vac_end = 0;
-    _vac_temp = NAN;
-    _vac_ret_temp = NAN;
+    link_set(&_vac_sp, SMART_THERMAL_Setpoint(NAN), false);
+    link_set(&_vac_ret, SMART_THERMAL_Setpoint(NAN), true);
     _force_rem_s = 0;
     _fault_s = 0;
     _pulse_on = false;
@@ -95,6 +101,8 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
     _fr_armed = false;
 
     _pre_latched = false;
+    _sp_reached = false;
+    _sp_reached_for = NAN;
     _pre_target = NAN;
     _pre_rem_s = 0;
     _pre_in_min = -1;
@@ -213,13 +221,13 @@ uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in) {
     resolve_override();
     if (_vac_on && _have_mono && static_cast<int32_t>(_vac_end - _last_mono) <= 0) {
         _vac_on = false;
-        if (smart_thermal_is_valid(_vac_ret_temp)) {
+        if (smart_thermal_is_valid(_vac_ret.temp)) {
             // return temperature (design §8): an override for return_hold_min from the end
             uint32_t late = _last_mono - _vac_end;
             uint32_t hold = static_cast<uint32_t>(_cfg.return_hold_min) * static_cast<uint32_t>(60);
-            if (late < hold) start_return_override(_vac_ret_temp, hold - late);
+            if (late < hold) start_return_override(_vac_ret, hold - late);
         }
-        _vac_ret_temp = NAN;
+        link_set(&_vac_ret, SMART_THERMAL_Setpoint(NAN), true);
     }
 
     /* ---- inputs ---- */
@@ -392,12 +400,13 @@ void smart_thermal_room::advance_timers(uint32_t dt) {
         !_ovr_pending) {
         if (_ovr_rem_s > dt) {
             _ovr_rem_s -= dt;
-        } else if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret_temp)) {
+        } else if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret.temp)) {
             // return temperature (design §8): an override for return_hold_min from the return
             uint32_t late = dt - _ovr_rem_s;
             uint32_t hold = static_cast<uint32_t>(_cfg.return_hold_min) * static_cast<uint32_t>(60);
             if (late < hold) {
-                start_return_override(_ovr_ret_temp, hold - late);
+                sp_link ret = _ovr_ret;
+                start_return_override(ret, hold - late);
             } else {
                 clear_override();
             }
@@ -440,20 +449,20 @@ float smart_thermal_room::base_setpoint_at(uint16_t off_min, uint8_t* level_out)
     uint32_t hold_s = static_cast<uint32_t>(_cfg.return_hold_min) * static_cast<uint32_t>(60);
     if (_vac_on) {
         int32_t rem = static_cast<int32_t>(_vac_end - _last_mono);
-        if (rem > 0 && off_s < static_cast<uint32_t>(rem)) return _vac_temp;
+        if (rem > 0 && off_s < static_cast<uint32_t>(rem)) return link_temp(_vac_sp);
         // the return part belongs to the vacation: above an older override too (design §8)
-        if (smart_thermal_is_valid(_vac_ret_temp) && off_s < static_cast<uint32_t>((rem > 0) ? rem : 0) + hold_s) {
-            return _vac_ret_temp;
+        if (smart_thermal_is_valid(_vac_ret.temp) && off_s < static_cast<uint32_t>((rem > 0) ? rem : 0) + hold_s) {
+            return link_temp(_vac_ret);
         }
     }
     // a vacation with a return temperature replaces any older override when it ends
-    bool vac_replaces = _vac_on && smart_thermal_is_valid(_vac_ret_temp);
+    bool vac_replaces = _vac_on && smart_thermal_is_valid(_vac_ret.temp);
     if (_ovr_type != SMART_THERMAL_OVERRIDE_NONE && !vac_replaces) {
         bool active = _ovr_type == SMART_THERMAL_OVERRIDE_MANUAL || _ovr_pending || off_s < _ovr_rem_s;
-        if (active) return _ovr_temp;
-        if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret_temp) &&
+        if (active) return link_temp(_ovr_sp);
+        if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret.temp) &&
             off_s < _ovr_rem_s + hold_s) {
-            return _ovr_ret_temp;
+            return link_temp(_ovr_ret);
         }
     }
     if (_local_ok) {
@@ -488,17 +497,17 @@ bool smart_thermal_room::next_change(uint16_t from_off, uint16_t horizon, uint16
         if (rem > 0) {
             uint32_t m = (static_cast<uint32_t>(rem) + static_cast<uint32_t>(59)) / static_cast<uint32_t>(60);
             if (m > from_off && m < best) best = m;
-            if (smart_thermal_is_valid(_vac_ret_temp) && m + hold_m > from_off && m + hold_m < best) {
+            if (smart_thermal_is_valid(_vac_ret.temp) && m + hold_m > from_off && m + hold_m < best) {
                 best = m + hold_m;
             }
         }
     }
     if ((_ovr_type == SMART_THERMAL_OVERRIDE_FOR || _ovr_type == SMART_THERMAL_OVERRIDE_UNTIL_NEXT ||
          _ovr_type == SMART_THERMAL_OVERRIDE_AWAY) &&
-        !_ovr_pending && !(_vac_on && smart_thermal_is_valid(_vac_ret_temp))) {
+        !_ovr_pending && !(_vac_on && smart_thermal_is_valid(_vac_ret.temp))) {
         uint32_t m = (_ovr_rem_s + static_cast<uint32_t>(59)) / static_cast<uint32_t>(60);
         if (m > from_off && m < best) best = m;
-        if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret_temp) &&
+        if (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY && smart_thermal_is_valid(_ovr_ret.temp) &&
             m + hold_m > from_off && m + hold_m < best) {
             best = m + hold_m;
         }
@@ -527,13 +536,23 @@ bool smart_thermal_room::check_preheat(float t, float s_now, float* target, uint
         uint16_t c = 0;
         if (!next_change(off, h, &c)) break;
         float tgt = setpoint_at(c) - _cfg.arrival_margin_c;
-        if (tgt > s_now - _cfg.hyst_low_c + 0.01f && tgt > t && preheat_allowed_at(c)) {
+        float start_below = _pre_latched ? tgt : tgt - _cfg.hyst_low_c;
+        if (tgt > s_now - _cfg.hyst_low_c + 0.01f && t < start_below && preheat_allowed_at(c)) {
+            // already heating: stopping costs the boiler delay again, so ask "if I stop now
+            // and restart in a minute, am I still in time?" (no off-minute before a preheat)
             sim_result r;
-            simulate(0, c, tgt, false, &r);
+            simulate((_out != 0U) ? 1U : 0U, c, tgt, false, &r);
             if (r.reach_min < 0) {  // starting now is already just in time (or late)
-                *target = tgt;
-                *at_off = c;
-                return true;
+                // ... but only if heating now still changes the arrival: a few minutes
+                // before the change the heat would come after it (boiler delay)
+                sim_result r_on, r_off;
+                simulate(0, c, NAN, false, &r_on);
+                simulate(0xFFFFU, c, NAN, false, &r_off);
+                if (r_on.t_end - r_off.t_end >= ST_PRE_GAIN_C) {
+                    *target = tgt;
+                    *at_off = c;
+                    return true;
+                }
             }
         }
         off = c;
@@ -582,19 +601,36 @@ uint8_t smart_thermal_room::decide(float t) {
     float lo = s_now - _cfg.hyst_low_c;
     float hi = s_now + _cfg.hyst_high_c;
 
+    if (!smart_thermal_is_valid(_sp_reached_for) || fabsf(s_now - _sp_reached_for) > 0.05f) {
+        _sp_reached_for = s_now;
+        _sp_reached = false;
+    }
+    if (t >= lo) _sp_reached = true;
+
     // 4. preheat
     bool pre = false;
     if (timeline) {
         if (_pre_latched && (t >= _pre_target || _pre_rem_s == 0U)) _pre_latched = false;
+        if (_pre_latched && !basic) {
+            // the radiators already hold enough heat to reach the target by the change time
+            sim_result rp;
+            simulate(0xFFFFU, static_cast<uint16_t>(_pre_rem_s / static_cast<uint32_t>(60)), NAN, false, &rp);
+            if (rp.t_end >= _pre_target) _pre_latched = false;
+        }
         float tgt = NAN;
         uint16_t at = 0;
         if (basic) {
             uint16_t off = 0;
             for (uint8_t i = 0; i < 8U; i++) {
                 uint16_t c = 0;
-                if (!next_change(off, _cfg.basic_preheat_min, &c)) break;
+                // already heating: keep on if the fixed preheat starts within the boiler delay
+                uint16_t lead = (_out != 0U) ? static_cast<uint16_t>(delay_pred_min() + 1.5f) : 0U;
+                if (!next_change(off, static_cast<uint16_t>(_cfg.basic_preheat_min + lead), &c)) break;
                 float g = setpoint_at(c) - _cfg.arrival_margin_c;
-                if (g > lo + 0.01f && t < g && preheat_allowed_at(c)) {
+                float start_below = _pre_latched ? g : g - _cfg.hyst_low_c;
+                // a fixed preheat that cannot deliver heat before the change is pointless
+                bool useful = _pre_latched || static_cast<float>(c) > delay_pred_min() + 1.0f;
+                if (g > lo + 0.01f && t < start_below && useful && preheat_allowed_at(c)) {
                     pre = true;
                     tgt = g;
                     at = c;
@@ -629,6 +665,17 @@ uint8_t smart_thermal_room::decide(float t) {
             simulate(0xFFFFU, lh, NAN, false, &r);
             reg = (r.t_end <= lo);
         }
+        // the residual heat is already enough (design §6.2): starting now would only be
+        // undone. Not when the room is clearly cold and does not rise as measured: then the
+        // predicted peak is a model error and will not come (a room at the arrival margin,
+        // still rising after the preheat, keeps the veto)
+        float slope = 0.0f, tmax = 0.0f;
+        bool rising = ring_slope(&slope, &tmax) && slope > 0.0f;
+        if (reg && (t > lo - ST_PEAK_SAFETY_C || rising)) {
+            simulate(0xFFFFU, peak_h, NAN, true, &r);
+            float veto = (basic ? hi + 0.2f : hi) - ST_PEAK_GAP_C;
+            if (r.peak >= veto) reg = false;
+        }
     }
 
     // 6. vetoes on regulation before a downward change
@@ -638,9 +685,11 @@ uint8_t smart_thermal_room::decide(float t) {
         if (next_change(0, ST_COAST_HORIZON, &c)) {
             float s_next = setpoint_at(c);
             if (s_next < s_now - 0.05f) {
-                if (_cfg.end_coast_enable != 0U) {
+                if (_cfg.end_coast_enable != 0U && _sp_reached) {
                     simulate(0xFFFFU, c, NAN, false, &r);
-                    if (r.t_end >= s_now - _cfg.end_margin_c) {
+                    // from OFF the room must be clearly short, or the output flickers
+                    float slack = (_out == 0U) ? _cfg.hyst_low_c : 0.0f;
+                    if (r.t_end >= s_now - _cfg.end_margin_c - slack) {
                         reg = false;
                         coast = true;
                     }
@@ -753,7 +802,9 @@ int8_t smart_thermal_room::add_level(const char* name, float temp_c) {
 }
 bool smart_thermal_room::set_level(uint8_t idx, const char* name, float temp_c) {
     _pred_age_s = ST_PRED_REFRESH_S;
-    return _sched.set_level(idx, name, temp_c);
+    bool ok = _sched.set_level(idx, name, temp_c);
+    relink_levels();
+    return ok;
 }
 bool smart_thermal_room::get_level(uint8_t idx, char* name_out, float* temp_out) const {
     return _sched.get_level(idx, name_out, temp_out);
@@ -783,7 +834,9 @@ bool smart_thermal_room::clear_day(uint8_t dow) {
 SMART_THERMAL_Err smart_thermal_room::set_program(const SMART_THERMAL_Program* p) {
     _pred_age_s = ST_PRED_REFRESH_S;
     _pre_latched = false;
-    return _sched.set_program(p);
+    SMART_THERMAL_Err e = _sched.set_program(p);
+    relink_levels();
+    return e;
 }
 void smart_thermal_room::get_program(SMART_THERMAL_Program* p) const { _sched.get_program(p); }
 
@@ -805,7 +858,9 @@ SMART_THERMAL_Err smart_thermal_room::parse_line(const char* line, uint8_t* err_
     _pred_age_s = ST_PRED_REFRESH_S;
     if (c == 'M' || c == 'W' || c == 'Q') return parse_model_line(line, err_pos);
     _pre_latched = false;
-    return _sched.parse_line(line, err_pos);
+    SMART_THERMAL_Err e = _sched.parse_line(line, err_pos);
+    relink_levels();
+    return e;
 }
 void smart_thermal_room::print_program(SMART_THERMAL_WriteFn write) const {
     _sched.print_program(write);
@@ -821,68 +876,134 @@ static float st_override_temp(float temp_c) {
     return smart_thermal_clampf(temp_c, SMART_THERMAL_TEMP_MIN_C, SMART_THERMAL_TEMP_MAX_C);
 }
 
-void smart_thermal_room::start_return_override(float temp_c, uint32_t rem_s) {
+static bool st_is_off(const char* n) {
+    return (n[0] == 'O' || n[0] == 'o') && (n[1] == 'F' || n[1] == 'f') && (n[2] == 'F' || n[2] == 'f') &&
+           n[3] == '\0';
+}
+
+/* A temperature, or a level of the program kept linked by index and name (design §8).
+ * "OFF" = antifreeze; for a return temperature NAN means "the program", so OFF becomes the
+ * lowest level temperature. */
+bool smart_thermal_room::link_set(sp_link* l, const SMART_THERMAL_Setpoint& sp, bool is_return) const {
+    sp_link n;
+    n.level = SMART_THERMAL_LEVEL_OFF;
+    n.name[0] = '\0';
+    if (sp.level == NULL) {
+        n.temp = st_override_temp(sp.temp_c);
+    } else if (st_is_off(sp.level)) {
+        n.temp = is_return ? SMART_THERMAL_TEMP_MIN_C : static_cast<float>(NAN);
+    } else {
+        int8_t idx = _sched.find_level(sp.level);
+        if (idx < 0) return false;
+        n.level = static_cast<uint8_t>(idx);
+        n.temp = st_override_temp(_sched.get_level_temp(n.level));
+        uint8_t i = 0;
+        for (; i + 1U < SMART_THERMAL_NAME_LEN && sp.level[i] != '\0'; i++) n.name[i] = sp.level[i];
+        n.name[i] = '\0';
+    }
+    *l = n;
+    return true;
+}
+
+float smart_thermal_room::link_temp(const sp_link& l) const {
+    if (l.level == SMART_THERMAL_LEVEL_OFF) return l.temp;
+    float t = _sched.get_level_temp(l.level);
+    return smart_thermal_is_valid(t) ? st_override_temp(t) : l.temp;
+}
+
+/* After a program change: find the linked levels again by name; a level that no longer
+ * exists leaves its last known temperature. */
+void smart_thermal_room::relink_levels() {
+    sp_link* const links[4] = {&_ovr_sp, &_ovr_ret, &_vac_sp, &_vac_ret};
+    for (uint8_t i = 0; i < 4U; i++) {
+        sp_link* l = links[i];
+        if (l->level == SMART_THERMAL_LEVEL_OFF) continue;
+        int8_t idx = _sched.find_level(l->name);
+        if (idx >= 0) {
+            l->level = static_cast<uint8_t>(idx);
+            l->temp = st_override_temp(_sched.get_level_temp(l->level));
+        } else {
+            l->level = SMART_THERMAL_LEVEL_OFF;
+        }
+    }
+    _pred_age_s = ST_PRED_REFRESH_S;
+}
+
+void smart_thermal_room::start_return_override(const sp_link& ret, uint32_t rem_s) {
     _ovr_type = SMART_THERMAL_OVERRIDE_FOR;
-    _ovr_temp = temp_c;
+    _ovr_sp = ret;
     _ovr_rem_s = rem_s;
     _ovr_pending = false;
-    _ovr_ret_temp = NAN;
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
 }
 
-void smart_thermal_room::set_override_until_next(float temp_c) {
-    _ovr_ret_temp = NAN;
+bool smart_thermal_room::set_override_until_next(SMART_THERMAL_Setpoint sp) {
+    sp_link l;
+    if (!link_set(&l, sp, false)) return false;
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _ovr_type = SMART_THERMAL_OVERRIDE_UNTIL_NEXT;
-    _ovr_temp = st_override_temp(temp_c);
+    _ovr_sp = l;
     _ovr_rem_s = 0;
     _ovr_pending = true;
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
     resolve_override();
+    return true;
 }
 
-void smart_thermal_room::set_override_for(float temp_c, uint16_t minutes) {
+bool smart_thermal_room::set_override_for(SMART_THERMAL_Setpoint sp, uint16_t minutes) {
     if (minutes == 0U) {
         clear_override();
-        return;
+        return true;
     }
-    _ovr_ret_temp = NAN;
+    sp_link l;
+    if (!link_set(&l, sp, false)) return false;
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _ovr_type = SMART_THERMAL_OVERRIDE_FOR;
-    _ovr_temp = st_override_temp(temp_c);
+    _ovr_sp = l;
     _ovr_rem_s = static_cast<uint32_t>(minutes) * static_cast<uint32_t>(60);
     _ovr_pending = false;
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
+    return true;
 }
 
-void smart_thermal_room::set_override_manual(float temp_c) {
-    _ovr_ret_temp = NAN;
+bool smart_thermal_room::set_override_manual(SMART_THERMAL_Setpoint sp) {
+    sp_link l;
+    if (!link_set(&l, sp, false)) return false;
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _ovr_type = SMART_THERMAL_OVERRIDE_MANUAL;
-    _ovr_temp = st_override_temp(temp_c);
+    _ovr_sp = l;
     _ovr_rem_s = 0;
     _ovr_pending = false;
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
+    return true;
 }
 
-void smart_thermal_room::set_away_until(uint8_t hour, uint8_t minute, float temp_c, float return_temp_c) {
-    if (hour > 23U || minute > 59U) return;
+bool smart_thermal_room::set_away_until(uint8_t hour, uint8_t minute, SMART_THERMAL_Setpoint sp,
+                                        SMART_THERMAL_Setpoint return_sp) {
+    if (hour > 23U || minute > 59U) return false;
+    sp_link l, r;
+    if (!link_set(&l, sp, false) || !link_set(&r, return_sp, true)) return false;
     _ovr_type = SMART_THERMAL_OVERRIDE_AWAY;
-    _ovr_temp = st_override_temp(temp_c);
-    _ovr_ret_temp = smart_thermal_is_valid(return_temp_c) ? st_override_temp(return_temp_c) : static_cast<float>(NAN);
+    _ovr_sp = l;
+    _ovr_ret = r;
     _ovr_away_mod = static_cast<uint16_t>(static_cast<uint16_t>(hour) * 60U + minute);
     _ovr_rem_s = 0;
     _ovr_pending = true;
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
     resolve_override();
+    return true;
 }
 
 void smart_thermal_room::clear_override() {
     _ovr_type = SMART_THERMAL_OVERRIDE_NONE;
-    _ovr_temp = NAN;
-    _ovr_ret_temp = NAN;
+    link_set(&_ovr_sp, SMART_THERMAL_Setpoint(NAN), false);
+    link_set(&_ovr_ret, SMART_THERMAL_Setpoint(NAN), true);
     _ovr_rem_s = 0;
     _ovr_pending = false;
     _pre_latched = false;
@@ -891,9 +1012,12 @@ void smart_thermal_room::clear_override() {
 
 void smart_thermal_room::get_override_info(SMART_THERMAL_OverrideInfo* info) const {
     if (info == NULL) return;
+    bool away = (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY);
     info->type = _ovr_type;
-    info->temp_c = _ovr_temp;
-    info->return_temp_c = (_ovr_type == SMART_THERMAL_OVERRIDE_AWAY) ? _ovr_ret_temp : static_cast<float>(NAN);
+    info->temp_c = link_temp(_ovr_sp);
+    info->level = _ovr_sp.level;
+    info->return_temp_c = away ? link_temp(_ovr_ret) : static_cast<float>(NAN);
+    info->return_level = away ? _ovr_ret.level : static_cast<uint8_t>(SMART_THERMAL_LEVEL_OFF);
     if (_ovr_type == SMART_THERMAL_OVERRIDE_NONE) {
         info->remaining_min = 0;
     } else if (_ovr_type == SMART_THERMAL_OVERRIDE_MANUAL || _ovr_pending) {
@@ -904,26 +1028,32 @@ void smart_thermal_room::get_override_info(SMART_THERMAL_OverrideInfo* info) con
     }
 }
 
-void smart_thermal_room::set_vacation(uint32_t end_mono_s, float temp_c, float return_temp_c) {
+bool smart_thermal_room::set_vacation(uint32_t end_mono_s, SMART_THERMAL_Setpoint sp, SMART_THERMAL_Setpoint return_sp) {
+    sp_link l, r;
+    if (!link_set(&l, sp, false) || !link_set(&r, return_sp, true)) return false;
     _vac_on = true;
     _vac_end = end_mono_s;
-    _vac_temp = st_override_temp(temp_c);
-    _vac_ret_temp = smart_thermal_is_valid(return_temp_c) ? st_override_temp(return_temp_c) : static_cast<float>(NAN);
+    _vac_sp = l;
+    _vac_ret = r;
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
+    return true;
 }
 
 void smart_thermal_room::clear_vacation() {
     _vac_on = false;
-    _vac_ret_temp = NAN;
+    link_set(&_vac_ret, SMART_THERMAL_Setpoint(NAN), true);
     _pre_latched = false;
     _pred_age_s = ST_PRED_REFRESH_S;
 }
 
-bool smart_thermal_room::get_vacation(uint32_t* end_mono_s, float* temp_c, float* return_temp_c) const {
+bool smart_thermal_room::get_vacation(uint32_t* end_mono_s, float* temp_c, float* return_temp_c, uint8_t* level,
+                                      uint8_t* return_level) const {
     if (end_mono_s != NULL) *end_mono_s = _vac_end;
-    if (temp_c != NULL) *temp_c = _vac_temp;
-    if (return_temp_c != NULL) *return_temp_c = _vac_ret_temp;
+    if (temp_c != NULL) *temp_c = link_temp(_vac_sp);
+    if (return_temp_c != NULL) *return_temp_c = link_temp(_vac_ret);
+    if (level != NULL) *level = _vac_sp.level;
+    if (return_level != NULL) *return_level = _vac_ret.level;
     return _vac_on;
 }
 

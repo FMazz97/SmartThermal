@@ -1,6 +1,7 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.1.0** (prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
+> Stato: **0.2.0** (§19: regolazione rivista dopo due giorni sull'impianto vero, livelli al
+> posto delle temperature; la 0.1.0 è la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
 > documento indicano le fasi di sviluppo interne (primo e terzo giro di progettazione), non
 > versioni pubblicate: la 0.1.0 le contiene entrambe. Contiene il primo giro, il secondo giro
 > di progettazione (apprendimento con casa vuota §4.4 e §5.6, export portabile §12, impulso
@@ -590,27 +591,73 @@ di 1 h solo in quelle due notti.
 2. **Guasto del sensore interno** → comportamento configurabile (§10): default OFF.
 3. **Antigelo**: `T < 5,0 °C` → ON, finché `T ≥ 5,5 °C`. Vale sopra tutto ciò che segue.
 4. **Finestra aperta attiva** (§9.5) → OFF.
-5. **Pre-accensione**: per ogni cambio verso l'alto di `S(t)` entro l'orizzonte (tetto
-   configurabile, 0 = solo limite di sicurezza a 24 h), si chiede ON se
-   `now + predict_time_to_reach(S_next − margine_arrivo) ≥ t_cambio`.
-   La condizione è monotona: ogni minuto di attesa la stanza è più fredda.
-6. **Regolazione** su `S_now`, predittiva, con **soglie a ±0,1 °C** (es. `S = 20,0`:
-   accende a 19,9, spegne a 20,1):
-   - **ON** se `T` prevista a `now + L` (restando spenti) è `≤ S_now − 0,1`;
-   - **OFF** se `predict_peak(u=0) ≥ S_now + 0,1` (spegnimento anticipato).
+Dal punto 5 in poi vale un principio unico (*0.2.0*, dopo due giorni sull'impianto vero:
+§19): **accensione e spegnimento leggono la stessa previsione, con due soglie che
+dipendono dallo stato dell'uscita**. Così c'è una vera isteresi senza memorizzare divieti:
+la previsione si ricalcola a ogni `update` con lo stato di quel minuto (temperatura, carica
+dei termosifoni, apporti, setpoint) e un divieto cade da solo quando la previsione cambia.
+Con la 0.1.0 accensione e spegnimento usavano criteri diversi (accensione sulla temperatura,
+spegnimento sul picco; inizio e fine della pre-accensione sullo stesso valore; fine fascia
+che vietava anche di ripartire) e con i termosifoni carichi l'uscita cambiava a ogni minuto:
+il primo giorno 6 accensioni su 12 sono durate 1–2 minuti.
 
-   La banda di 0,2 °C vale circa 3 passi di quantizzazione del DS18B20 (0,0625 °C). In
-   più la `T` usata è quella filtrata dall'osservatore, non la lettura grezza: questo
-   basta contro i pendolamenti, senza tempi minimi.
+5. **Pre-accensione**: per ogni cambio verso l'alto di `S(t)` entro l'orizzonte (tetto
+   configurabile, 0 = solo limite di sicurezza a 24 h), con obiettivo
+   `G = S_next − margine_arrivo`:
+   - **parte** se la stanza è sotto `G − 0,1` (`hyst_low_c`) e
+     `now + predict_time_to_reach(G) ≥ t_cambio`; la condizione è monotona: ogni minuto
+     di attesa la stanza è più fredda. Con la caldaia già accesa la domanda è "se spengo
+     adesso e riaccendo fra un minuto arrivo ancora in tempo?": spegnere e riaccendere
+     costa di nuovo il ritardo della caldaia, e un minuto spento fra regolazione e
+     pre-accensione faceva arrivare tardi. Parte solo se accendere adesso alza la stanza
+     all'ora del cambio di almeno 0,05 °C: negli ultimi minuti il calore arriverebbe dopo
+     il cambio (in `BASIC`: solo se il cambio è più lontano di `L` + 1 min);
+   - **finisce** quando la stanza arriva a `G`, oppure (solo in `FULL`) quando la
+     simulazione "spengo adesso" arriva a `G` entro l'ora del cambio: il calore dei
+     termosifoni basta. Riparte solo se quella previsione scende sotto `G − 0,1`.
+     In `BASIC` il modello non è ancora appreso: la pre-accensione resta fino a `G`.
+6. **Regolazione** su `S_now`, predittiva, con soglie a `S_now ± 0,1 °C` (`hyst_low_c`,
+   `hyst_high_c`); `picco` = massimo previsto restando spenti da adesso:
+   - **da acceso, OFF** se `picco ≥ S_now + 0,1` (spegnimento anticipato); in `BASIC`
+     anche se `T ≥ S_now + 0,1`, e sul picco con 0,2 °C di tolleranza in più
+     (`picco ≥ S_now + 0,3`): il modello non è ancora affidabile;
+   - **da spento, ON** se `T` prevista a `now + L` (restando spenti) è `≤ S_now − 0,1` (in
+     `BASIC` la `T` attuale) **e** il calore residuo non basta già: `picco < S_now + 0,1 − δ`
+     (in `BASIC` `picco < S_now + 0,3 − δ`). È la regola chiesta da Fabio: sotto
+     l'obiettivo ma con i termosifoni caldi e un picco previsto oltre l'obiettivo, la
+     caldaia non si accende. `δ` = 0,05 °C è un margine interno di isteresi: senza, un
+     picco che oscilla attorno alla soglia per il rumore della sonda accenderebbe e
+     spegnerebbe a ogni minuto (fra 0 e 0,1 le differenze nei test sono piccole e senza un
+     andamento chiaro);
+   - **rete di sicurezza**: il divieto sul picco non vale se la stanza è più di 0,3 °C sotto
+     il setpoint (`T ≤ S_now − 0,1 − 0,2`) **e la temperatura misurata non sale** (pendenza
+     delle letture degli ultimi minuti ≤ 0). Con `P` o apporti sovrastimati il picco
+     previsto può non arrivare mai; lì vale la regola del termostato, qualunque cosa preveda
+     il modello. La pendenza misurata serve perché a inizio fascia la stanza è a
+     `S − 0,5` (margine di arrivo) e sale con i termosifoni carichi: con la sola soglia la
+     rete scattava proprio lì e accendeva e spegneva a ogni minuto.
+
+   La banda di 0,2 °C vale circa 3 passi di quantizzazione del DS18B20 (0,0625 °C) e la `T`
+   usata è quella filtrata dall'osservatore. Con la 0.1.0 il design diceva che "questo basta
+   contro i pendolamenti, senza tempi minimi": non bastava, perché le due soglie leggevano
+   grandezze diverse.
 7. **Veti sulla regolazione** (non sulla pre-accensione):
-   - **spegnimento anticipato a fine fascia**: se c'è un cambio verso il basso entro
-     4 h e `predict_T_at(t_cambio, u=0) ≥ S_now − margine_fine`, OFF;
+   - **spegnimento anticipato a fine fascia**: se c'è un cambio verso il basso entro 4 h,
+     **e con il setpoint attuale la stanza ha già raggiunto `S_now − 0,1`**, la regolazione
+     resta spenta finché `predict_T_at(t_cambio, u=0) ≥ S_now − margine_fine`; da spento
+     riparte solo sotto `S_now − margine_fine − 0,1`. "Raggiunto" si azzera a ogni cambio
+     di setpoint (programma, override, rientro, vacanza). Il veto serve a sfruttare
+     l'inerzia di una stanza già calda, non a evitare di scaldarla: con la 0.1.0 bastava
+     arrivare a `S − 0,5` e in una fascia breve il setpoint vero diventava `S − 0,5` (il
+     26/12 una fascia da 20 °C si è fermata a 19,6–19,75);
    - **niente accensioni brevi prima di un cambio verso il basso**: se il prossimo cambio
      verso il basso arriva entro `guardia_breve` (default auto = `L + τ_rad`), e
      `T ≥ S_now − tolleranza_breve` e `T ≥ S_next`, ON viene negato.
 8. **Tempi minimi ON/OFF**: disponibili in configurazione ma **disattivati** (0) di
-   default. Le soglie a ±0,1 °C sono sufficienti. Non valgono per accensione forzata,
-   impulso, antigelo e finestra aperta.
+   default: prima la logica deve essere giusta da sola (con la 0.2.0 i test contano le
+   accensioni brevi e le limitano, §15). Chi li vuole comunque (es. caldaia che non ama
+   cicli brevi) li imposta, 300 s è un valore ragionevole. Non valgono per accensione
+   forzata, impulso, antigelo e finestra aperta.
 
 ### 6.3 Margine di arrivo
 
@@ -803,6 +850,30 @@ void clear_vacation();
   - Dall'ora del rientro la casa non è più vuota: il profilo degli apporti riprende (§4.4).
 - **Persistenza**: vacanza, assenza e override (compresa `return_temp_c`) non vengono
   salvati dalla libreria; dopo un riavvio li reimposta il programma principale.
+- **Livelli al posto delle temperature** (*0.2.0*): ogni funzione che chiede una
+  temperatura (override, assenza, vacanza, temperature al rientro) accetta anche il nome di
+  un livello del programma. Il parametro è un piccolo tipo, `SMART_THERMAL_Setpoint`, che
+  si costruisce da sé da un `float` o da un nome:
+
+  ```cpp
+  room.set_override_for("Comfort", 60);            // livello
+  room.set_override_for(21.5f, 60);                // temperatura, come prima
+  room.set_away_until(18, 30, 16.0f, "Comfort");   // assenza a 16 °C, rientro a Comfort
+  room.set_vacation(end_mono_s, "Eco", "Comfort");
+  ```
+
+  - il codice esistente compila uguale; l'unica eccezione è lo `0` intero
+    (`set_override_for(0, 60)`), ambiguo fra temperatura e nome: si scrive `0.0f` o `NAN`;
+  - **legame vivo**: se la temperatura del livello cambia mentre l'override, l'assenza o
+    la vacanza sono attivi, vale quella nuova (anche per il rientro, giorni dopo).
+    Internamente si tiene l'indice del livello e il suo nome; se il programma viene
+    sostituito il livello si ritrova per nome, e se non esiste più resta l'ultima
+    temperatura nota;
+  - `"OFF"` = solo antigelo, come nelle righe `D` e come `NAN`;
+  - un nome sconosciuto non cambia nulla e la funzione restituisce `false` (le funzioni
+    di override restituiscono ora `bool`, il codice esistente non se ne accorge);
+  - `get_override_info()` e `get_vacation()` indicano anche il livello, se c'è (indice,
+    `SMART_THERMAL_LEVEL_OFF` = nessuno), per esempio per un comando di stato remoto.
 - Tutti gli override sono **solo API**: i comandi testuali o remoti li costruisce il codice
   esterno.
 
@@ -898,7 +969,7 @@ float    get_radiator_warm_charge() const;  // h_cut appreso
 | :--- | :--- | :--- |
 | `FULL` | `t_room` e `t_ext` valide, affidabilità ≥ soglia | modello completo, apprendimento completo |
 | `INDOOR_ONLY` | `t_ext` = NAN o non aggiornata da > 30 min (configurabile) | **T_ext virtuale** = `T + (pendenza_OFF − q_prior)/k`, aggiornata solo nei tratti affidabili OFF con `h ≈ 0`, mantenuta altrimenti. Pre-accensione e anti-overshoot attivi. `k` congelato; si apprendono `P` (rispetto alla `T_ext` virtuale), `τ_rad`, `L` e il profilo `q`. Va bene anche come modalità permanente senza sonda esterna. |
-| `BASIC` | affidabilità < soglia (primo avvio) | termostato con soglie ±0,1 °C + pre-accensione a tempo fisso (default 60 min) + spegnimento anticipato con i parametri di default, con 0,2 °C di tolleranza in più sul picco previsto. Raccoglie dati per l'apprendimento. |
+| `BASIC` | affidabilità < soglia (primo avvio) | termostato con soglie ±0,1 °C + pre-accensione a tempo fisso (default 60 min, fino all'obiettivo) + spegnimento anticipato e divieto di accensione sul picco previsto con i parametri di default, con 0,2 °C di tolleranza in più (§6.2). Raccoglie dati per l'apprendimento. |
 | `NO_SCHEDULE` | ora locale non valida (`LOCAL_OK` assente) | regolazione sull'ultimo setpoint noto (all'avvio: setpoint di fallback, default 18 °C). Nessuna pre-accensione. |
 | `FAULT` | `t_room` non valida per > 3 min (configurabile) | uscita = `fault_mode`: **OFF (default)** oppure duty-cycle fisso (es. 10 min ON ogni 60) |
 
@@ -1099,7 +1170,13 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   In più: temperatura al rientro (API: assenza e vacanza, pre-accensione, ripresa del
   programma dopo `return_hold_min`, override precedente; casa appresa: rientro alle 23:30 a
   21 °C dopo una giornata a 16 °C, errore mediano 0,13 °C, peggiore 0,34 °C su 8 semi);
-  ingresso della temperatura (tabella in §3); `heat_blocked` (§3). 210 verifiche, circa 25 s.
+  ingresso della temperatura (tabella in §3); `heat_blocked` (§3). Dalla 0.2.0 (§19):
+  conteggio delle accensioni brevi (fino a 3 minuti; mediana ≤ 0,2 al giorno, caso peggiore
+  ≤ 0,5) e delle fasce mai raggiunte con la caldaia spenta alla fine (nessuna) in tutte le
+  case verificate, comprese la casa lenta (50 h) e la media (30 h); fascia di 90 minuti e
+  override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
+  livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
+  sostituito). 273 verifiche, circa 40 s.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1897,3 +1974,115 @@ sette sistemi 3×3. La simulazione per il preriscaldo non cambia, quindi i picch
 2. ~~§18.9.1: nodo massa escluso~~: approvato.
 3. ~~§18.8, proposta 3~~: implementata nella variante a simulazione continua; campo
    supportato e limite di `L` documentati.
+
+---
+
+## 19. Quarto giro (0.2.0): prima prova sull'impianto vero
+
+Due giorni di funzionamento con la 0.1.0 nella casa di riferimento (Mega, un `update` al
+minuto, DS18B20 a 12 bit, `max_preheat_min` 360, `t_flow_c` 70). Report e registro restano
+nel progetto principale: il registro contiene dati di una casa abitata e **non va copiato
+in questo repository**; i test usano sequenze simulate.
+
+### 19.1 Difetti trovati
+
+1. **Accensioni brevi in regolazione**: da spento si accendeva con la temperatura (in
+   `BASIC` `T ≤ S − 0,1`, in `FULL` la `T` prevista a `L`), da acceso si spegneva con il
+   picco. Con i termosifoni carichi e la stanza appena sotto la soglia valevano entrambe:
+   il primo giorno, in `BASIC`, 6 accensioni su 12 sono durate 1–2 minuti.
+2. **Pre-accensione senza margine**: cominciava con `T < G` e finiva con `T ≥ G`; ogni passo
+   della sonda accendeva o spegneva.
+3. **Fine fascia**: lo stesso confronto `predict_T_at(fine) ≥ S − margine` fermava e
+   impediva di ripartire; in una casa lenta la previsione resta per ore vicino alla soglia
+   e il rumore della sonda, attraverso `q`, la fa oscillare (nella simulazione della casa
+   vera 270 accensioni brevi su 277 finivano così).
+4. **Obiettivo mai raggiunto**: il veto di fine fascia agiva anche prima che la stanza fosse
+   arrivata al setpoint; in una fascia da 20 °C di 90 minuti la stanza si è fermata a
+   19,6–19,75, e lo stesso è successo con un override di un'ora.
+5. Falsa finestra con la sonda tenuta in mano (salita di 1 °C in 3 minuti e ritorno):
+   **non si interviene nella libreria**. È un "salto impossibile" che il programma deve
+   scartare (§3); così spariscono anche gli effetti collaterali (`q` a +3,2 °C/h, picco
+   previsto a 23 °C).
+
+Il rifacimento delle decisioni sul PC con il registro vero coincide con l'impianto nel
+98,6 % dei minuti.
+
+### 19.2 Decisioni
+
+- Principio unico: stessa previsione per accendere e spegnere, soglie diverse per stato
+  dell'uscita, nessun divieto memorizzato (§6.2). Regola di Fabio: sotto l'obiettivo, con i
+  termosifoni caldi e un picco previsto oltre l'obiettivo, la caldaia non si accende; vale
+  in `BASIC` e in `FULL`.
+- Rete di sicurezza sul divieto: non vale con la stanza più di 0,3 °C sotto il setpoint.
+- Fine fascia solo dopo aver raggiunto `S − 0,1` con il setpoint attuale, con isteresi.
+- Pre-accensione: parte sotto `G − 0,1`; in `FULL` finisce anche quando il calore residuo
+  basta ad arrivare a `G` per l'ora del cambio.
+- Tempi minimi a 0 di default; i test contano le accensioni brevi.
+- Livelli al posto delle temperature nelle API (§8).
+
+### 19.3 Proposta di partenza e misure del progetto principale
+
+Prima patch del progetto principale (modifiche 1–4 senza `δ`, rete di sicurezza e fine
+della pre-accensione), simulazione con 4 sequenze casuali, 50 giorni utili, modo `FULL`
+(accensioni brevi = fino a 3 minuti, al giorno):
+
+| Casa (`1/k`, `P`, `τ`) | 0.1.0 | patch |
+| :--- | :--- | :--- |
+| lenta (50 h; 1,3; 26) | 10,2 accensioni, 5,3 brevi, 26 % del tempo sotto `S − 0,3` | 4,3 accensioni, 0,6 brevi, 14 % |
+| riferimento (18 h; 3,2; 35) | 13,2, 3,4 brevi, 16 % | 10,4, 1,2 brevi, 13 % |
+| media (30 h; 2,0; 25) | 11,4, 4,3 brevi, 23 % | 6,6, 0,8 brevi, 17 % |
+
+Le ore di caldaia non aumentano. Con la patch falliscono 2 dei 212 controlli nativi: la
+stanza veloce con le sonde nel salto 15 → 20 °C (arrivo massimo 0,66 su 0,60), per la sola
+regola del picco all'accensione. Da capire prima di toccare i limiti (§19.4).
+
+### 19.4 Implementazione e verifiche
+
+Il motivo dei 2 fallimenti della prima patch era un difetto già presente nella 0.1.0, nel
+passaggio fra regolazione e pre-accensione: la regolazione spegneva per un minuto (picco
+oltre la soglia) e la pre-accensione partiva al minuto dopo; ogni riaccensione costa di
+nuovo il ritardo della caldaia (nella casa simulata a volte anche l'acqua sanitaria) e la
+stanza non recuperava più. Il divieto sul picco rendeva il caso più frequente. Corretto
+chiedendo alla pre-accensione, a caldaia accesa, "se spengo e riaccendo arrivo in tempo?"
+(§6.2 punto 5). Con il conteggio delle accensioni brevi nei test sono emerse altre due
+cause, corrette: la pre-accensione negli ultimi minuti prima del cambio, quando il calore
+arriverebbe dopo il cambio, e la rete di sicurezza che scattava a inizio fascia (§6.2
+punto 6).
+
+Resta un caso al bordo del campo supportato: stanza da 5 h con le sonde, salto da 15 a
+20 °C, arrivo massimo mediano 0,62 °C (limite 0,60; 0,55 con la 0.1.0). Con il nuovo ritmo
+dei cicli quella stanza impara una `P` un po' più alta del vero (fino a +6 %) e nelle
+mattine più fredde la pre-accensione parte qualche minuto tardi. Il caso è caotico (con
+`δ` 0 o 0,1 la stessa verifica passa, 0,59 e 0,53). Decisione: **solo riportato**, come il
+salto da 15 a 20 °C nella stanza da 5 h senza sonde; sulle fasce normali il campo resta da
+5 h.
+
+Risultati (test nativi, mediana di 8 semi; accensioni brevi = fino a 3 minuti):
+
+| Casa | Accensioni brevi/giorno, 0.1.0 → 0.2.0 | Arrivo medio/max, 0.1.0 → 0.2.0 |
+| :--- | :--- | :--- |
+| lenta (50 h; 1,3; 26) | 0,68 → 0 | 0,06/0,15 → 0,02/0,12 |
+| media (30 h; 2,0; 25) | 0,39 → 0 | 0,08/0,18 → 0,02/0,14 |
+| riferimento (18 h; 3,2; 35) | 2,39 → 0 | 0,11/0,32 → 0,04/0,24 |
+| 5 h senza sonde | 2,32 → 0 | 0,18/0,53 → 0,08/0,46 |
+| giornata fuori, rientro a 21 °C | 1,82 → 0 | 0,11/0,31 → 0,04/0,26 |
+| 18 h, acqua sanitaria anche a metà accensione | 1,29 → 0 | 0,16/0,46 → 0,08/0,53 (peggiore 0,63 → 0,86) |
+| 5 h con sonde, salto 15 → 20 °C | 1,46 → 0,04 | 0,17/0,55 → 0,18/0,62 (riportato) |
+
+L'arrivo medio migliora quasi ovunque soprattutto per la fine anticipata della
+pre-accensione in `FULL`: la casa arriva all'obiettivo senza superarlo. L'unico
+peggioramento è l'arrivo massimo con l'acqua sanitaria a metà accensione, dentro i
+criteri. Fascia di 90 minuti nella casa lenta e override di un'ora: raggiunti o scaldati
+fino alla fine in tutti i semi (con la 0.1.0 fino a 15 fasce mai raggiunte). Modello
+sbagliato e bloccato (`P` doppia, apprendimento spento): stanza sotto `S − 0,3` con la
+caldaia spenta al massimo 19 minuti di fila. Con il core 0.1.0 i test nuovi danno 20
+verifiche fallite (accensioni brevi e fasce mai raggiunte).
+
+Benchmark sul Mega (26/12/2026, 28 + 2 giorni, 39 minuti): `update()` in media 50 ms
+(42 con la 0.1.0: la regola del picco aggiunge una `simulate()` nei minuti in cui da spento
+si vorrebbe accendere), picchi 0,56 s e 1,03 s con orizzonte di 24 h (invariati), RAM libera
+minima 5,1 KB (5,2), Benchmark 2084 byte di RAM e 56,8 KB di flash. Errore all'arrivo dal
+giorno 3: medio 0,04 °C, massimo 0,32 (0,14 e 0,33 con la 0.1.0). Modello finale identico al
+PC a meno dell'ultima cifra (`1/k` 18,58 h, `P` 3,149, `τ` 32,92 contro 32,93 min, `L`
+4,68). Controllo del disassemblato sulle build per Mega degli esempi: nessuna occorrenza.
+

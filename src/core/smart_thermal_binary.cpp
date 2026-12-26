@@ -112,7 +112,9 @@ size_t smart_thermal_room::export_program_bin(uint8_t* buf, size_t size) const {
 SMART_THERMAL_Err smart_thermal_room::import_program_bin(const uint8_t* buf, size_t len) {
     _pred_age_s = static_cast<uint32_t>(0xFFFF);
     _pre_latched = false;
-    return _sched.import_bin(buf, len);
+    SMART_THERMAL_Err e = _sched.import_bin(buf, len);
+    relink_levels();
+    return e;
 }
 
 /* ------------------------------------------------------------------------- */

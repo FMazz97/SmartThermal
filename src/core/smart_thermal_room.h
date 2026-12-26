@@ -71,18 +71,24 @@ class smart_thermal_room {
 
     /* ---- overrides (one at a time; a new one replaces the previous) ---- */
 
-    /** temp_c until the next switch point of the program. */
-    void set_override_until_next(float temp_c);
-    /** temp_c for the given minutes. */
-    void set_override_for(float temp_c, uint16_t minutes);
-    /** temp_c until clear_override(). */
-    void set_override_manual(float temp_c);
+    /*
+     * Every temperature below may also be a level name: set_override_for("Comfort", 60).
+     * @return false when a level name is unknown (nothing changes).
+     */
+
+    /** sp until the next switch point of the program. */
+    bool set_override_until_next(SMART_THERMAL_Setpoint sp);
+    /** sp for the given minutes. */
+    bool set_override_for(SMART_THERMAL_Setpoint sp, uint16_t minutes);
+    /** sp until clear_override(). */
+    bool set_override_manual(SMART_THERMAL_Setpoint sp);
     /**
      * Day out: temp_c (NAN = antifreeze) until hh:mm local. From the return time:
      * return_temp_c for return_hold_min minutes (NAN = the program at once), then the
      * program. The preheat reaches the return temperature at the return time.
      */
-    void set_away_until(uint8_t hour, uint8_t minute, float temp_c, float return_temp_c = NAN);
+    bool set_away_until(uint8_t hour, uint8_t minute, SMART_THERMAL_Setpoint sp,
+                        SMART_THERMAL_Setpoint return_sp = SMART_THERMAL_Setpoint(NAN));
     void clear_override();
     void get_override_info(SMART_THERMAL_OverrideInfo* info) const;
 
@@ -91,10 +97,15 @@ class smart_thermal_room {
      * antifreeze. From the end: return_temp_c for return_hold_min minutes (NAN = the
      * program at once). Not saved: after a reboot the sketch sets it again.
      */
-    void set_vacation(uint32_t end_mono_s, float temp_c, float return_temp_c = NAN);
+    bool set_vacation(uint32_t end_mono_s, SMART_THERMAL_Setpoint sp,
+                      SMART_THERMAL_Setpoint return_sp = SMART_THERMAL_Setpoint(NAN));
     void clear_vacation();
-    /** @return true when a vacation is active; outputs may be NULL. */
-    bool get_vacation(uint32_t* end_mono_s, float* temp_c, float* return_temp_c = NULL) const;
+    /**
+     * @return true when a vacation is active; outputs may be NULL. Levels:
+     * SMART_THERMAL_LEVEL_OFF when the temperature is not a program level.
+     */
+    bool get_vacation(uint32_t* end_mono_s, float* temp_c, float* return_temp_c = NULL, uint8_t* level = NULL,
+                      uint8_t* return_level = NULL) const;
 
     /** Heat ON for the given minutes (1..240) whatever the temperature. */
     void force_on_for(uint16_t minutes);
@@ -191,7 +202,16 @@ class smart_thermal_room {
     bool next_change(uint16_t from_off, uint16_t horizon, uint16_t* at_off) const;
     uint16_t horizon_min() const;
     void resolve_override();
-    void start_return_override(float temp_c, uint32_t rem_s);
+    /* temperature or level of an override, day out or vacation (design §8) */
+    struct sp_link {
+        float   temp;       /* temperature, or the last known one of the level */
+        uint8_t level;      /* program level, SMART_THERMAL_LEVEL_OFF = a temperature */
+        char    name[SMART_THERMAL_NAME_LEN];
+    };
+    bool link_set(sp_link* l, const SMART_THERMAL_Setpoint& sp, bool is_return) const;
+    float link_temp(const sp_link& l) const;
+    void relink_levels();
+    void start_return_override(const sp_link& ret, uint32_t rem_s);
     void advance_timers(uint32_t dt_s);
     uint8_t decide(float t);
     bool check_preheat(float t, float s_now, float* target, uint16_t* at_off);
@@ -295,15 +315,15 @@ class smart_thermal_room {
 
     /* overrides, vacation, force */
     uint8_t  _ovr_type;
-    float    _ovr_temp;
+    sp_link  _ovr_sp;
     uint32_t _ovr_rem_s;
     bool     _ovr_pending;  /* remaining time still to be computed from the local time */
     uint16_t _ovr_away_mod;
-    float    _ovr_ret_temp; /* day out: temperature from the return time, NAN = program */
+    sp_link  _ovr_ret;      /* day out: temperature from the return time, NAN = program */
     bool     _vac_on;
     uint32_t _vac_end;
-    float    _vac_temp;
-    float    _vac_ret_temp; /* temperature from the end of the vacation, NAN = program */
+    sp_link  _vac_sp;
+    sp_link  _vac_ret;      /* temperature from the end of the vacation, NAN = program */
     uint32_t _force_rem_s;
     uint32_t _fault_s;
 
@@ -327,6 +347,8 @@ class smart_thermal_room {
 
     /* preheat latch and cached predictions */
     bool     _pre_latched;
+    bool     _sp_reached;     /* the room reached setpoint - hyst_low with the current setpoint */
+    float    _sp_reached_for; /* setpoint _sp_reached refers to */
     float    _pre_target;
     uint32_t _pre_rem_s;
     int16_t  _pre_in_min;
