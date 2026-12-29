@@ -118,6 +118,8 @@ class SmartThermal {
     float getRadiatorWarmCharge() const { return _core.get_radiator_warm_charge(); }
     float getFlowRegime() const { return _core.get_flow_regime_c(); }
     float getReturnRegime() const { return _core.get_return_regime_c(); }
+    uint8_t getSensorCheck() const { return _core.get_sensor_check(); }
+    float getSensorRatio() const { return _core.get_sensor_ratio(); }
     bool isHouseEmpty() const { return _core.is_house_empty(); }
 
     /* helpers (camelCase wrappers of the free functions) */

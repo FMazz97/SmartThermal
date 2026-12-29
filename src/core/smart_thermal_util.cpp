@@ -301,6 +301,7 @@ void smart_thermal_default_config(SMART_THERMAL_Config* c) {
     c->init_power_c_h = 2.0f;
     c->init_tau_rad_min = 25.0f;
     c->init_delay_min = 5.0f;
+    c->preheat_end_mode = SMART_THERMAL_PREHEAT_END_CONTINUOUS;
 }
 
 void smart_thermal_program_init(SMART_THERMAL_Program* p) {

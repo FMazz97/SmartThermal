@@ -157,6 +157,13 @@ class smart_thermal_room {
     float get_radiator_warm_charge() const;    /**< learned charge meaning "radiators warm" */
     float get_flow_regime_c() const;           /**< learned flow temperature at steady state, NAN = unknown */
     float get_return_regime_c() const;         /**< learned return temperature at steady state, NAN = unknown */
+    /**
+     * Position check of the room sensor (SMART_THERMAL_SensorCheck), information only. It
+     * compares, on nights with the heating off, the cooling just after the stop with the
+     * cooling some hours later. Needs the outdoor temperature; restarts after a reboot.
+     */
+    uint8_t get_sensor_check() const;
+    float get_sensor_ratio() const;            /**< mean early / late cooling rate, NAN = no night yet */
     bool is_house_empty() const;               /**< vacation or day out active */
 
   private:
@@ -260,6 +267,8 @@ class smart_thermal_room {
     void ev_radiators_step(float dt_s, float u, float t);
     void ev_finish();
     void profile_step();
+    void sensor_step(float dt_s);
+    void sensor_reset();
     void apply_param(float* val, float* w_acc, float est, float w, float w_max, float lo, float hi,
                      float step_abs);
     float conf_of(float w, float w_conf) const;
@@ -383,6 +392,13 @@ class smart_thermal_room {
     float    _prof_acc;
     uint16_t _prof_n;
     uint8_t  _prof_hour;
+
+    /* room sensor check (design §11.1) */
+    uint8_t  _sc_phase;     /* 0 waiting, 1 early window, 2 between, 3 late window, 4 done or refused */
+    uint8_t  _sc_n;         /* nights in the mean */
+    float    _sc_t0, _sc_int;   /* start temperature and ∫(T - Te) dt of the window */
+    float    _sc_early;     /* loss rate of the early window, 1/h */
+    float    _sc_ratio;
 };
 
 #endif /* SMART_THERMAL_ROOM_H */

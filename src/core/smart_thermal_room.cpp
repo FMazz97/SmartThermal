@@ -136,6 +136,9 @@ void smart_thermal_room::set_config(const SMART_THERMAL_Config& cfg) {
         _cfg.anomaly_hold_max_min = _cfg.anomaly_hold_min_min;
     }
     if (_cfg.conf_min > 100U) _cfg.conf_min = 100U;
+    if (_cfg.preheat_end_mode > SMART_THERMAL_PREHEAT_END_EARLY) {
+        _cfg.preheat_end_mode = SMART_THERMAL_PREHEAT_END_CONTINUOUS;
+    }
     if (_cfg.fault_period_min == 0U) _cfg.fault_period_min = 1U;
     if (_cfg.fault_on_min > _cfg.fault_period_min) _cfg.fault_on_min = _cfg.fault_period_min;
     if (_cfg.night_start_min >= SMART_THERMAL_MINUTES_PER_DAY) _cfg.night_start_min = 22U * 60U;
@@ -179,6 +182,7 @@ void smart_thermal_room::reset_learning() {
     _prof_acc = 0.0f;
     _prof_n = 0;
     _prof_hour = 0xFFU;
+    sensor_reset();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -364,6 +368,9 @@ uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in) {
     if (!_disc && dt > 0U) {
         detect(static_cast<float>(pdt), t);
         learn(static_cast<float>(pdt), t);
+        sensor_step(static_cast<float>(pdt));
+    } else {
+        _sc_phase = 4;  // time jump: this night does not count
     }
 
     /* ---- decision ---- */
@@ -610,12 +617,24 @@ uint8_t smart_thermal_room::decide(float t) {
     // 4. preheat
     bool pre = false;
     if (timeline) {
-        if (_pre_latched && (t >= _pre_target || _pre_rem_s == 0U)) _pre_latched = false;
+        if (_pre_latched && (_pre_rem_s == 0U || (basic && t >= _pre_target))) _pre_latched = false;
         if (_pre_latched && !basic) {
-            // the radiators already hold enough heat to reach the target by the change time
+            // is the target reached by the change time with the heat already in the radiators?
+            uint16_t rem = static_cast<uint16_t>(_pre_rem_s / static_cast<uint32_t>(60));
+            bool done = t >= _pre_target;
             sim_result rp;
-            simulate(0xFFFFU, static_cast<uint16_t>(_pre_rem_s / static_cast<uint32_t>(60)), NAN, false, &rp);
-            if (rp.t_end >= _pre_target) _pre_latched = false;
+            if (!done) {
+                simulate(0xFFFFU, rem, NAN, false, &rp);
+                done = rp.t_end >= _pre_target;
+            }
+            if (done && _cfg.preheat_end_mode == SMART_THERMAL_PREHEAT_END_CONTINUOUS) {
+                // the target is only setpoint - margin: stop now only if the regulation, which
+                // aims at the setpoint from the change on, would not start the boiler again
+                float peak_min = smart_thermal_clampf(3.0f * _tau + delay_pred_min(), 60.0f, 360.0f);
+                simulate(0xFFFFU, static_cast<uint16_t>(rem + static_cast<uint16_t>(peak_min)), NAN, true, &rp);
+                done = rp.peak >= _pre_target + _cfg.arrival_margin_c + _cfg.hyst_high_c;
+            }
+            if (done) _pre_latched = false;
         }
         float tgt = NAN;
         uint16_t at = 0;
@@ -802,6 +821,7 @@ int8_t smart_thermal_room::add_level(const char* name, float temp_c) {
 }
 bool smart_thermal_room::set_level(uint8_t idx, const char* name, float temp_c) {
     _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
     bool ok = _sched.set_level(idx, name, temp_c);
     relink_levels();
     return ok;
@@ -818,6 +838,7 @@ uint8_t smart_thermal_room::get_level_flags(uint8_t idx) const { return _sched.g
 int8_t smart_thermal_room::find_level(const char* name) const { return _sched.find_level(name); }
 bool smart_thermal_room::set_day(uint8_t dow, const SMART_THERMAL_Switch* pts, uint8_t n) {
     _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
     return _sched.set_day(dow, pts, n);
 }
 uint8_t smart_thermal_room::get_day(uint8_t dow, SMART_THERMAL_Switch* pts_out, uint8_t max) const {
@@ -825,10 +846,12 @@ uint8_t smart_thermal_room::get_day(uint8_t dow, SMART_THERMAL_Switch* pts_out, 
 }
 bool smart_thermal_room::copy_day(uint8_t from_dow, uint8_t to_mask) {
     _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
     return _sched.copy_day(from_dow, to_mask);
 }
 bool smart_thermal_room::clear_day(uint8_t dow) {
     _pred_age_s = ST_PRED_REFRESH_S;
+    _pre_latched = false;
     return _sched.clear_day(dow);
 }
 SMART_THERMAL_Err smart_thermal_room::set_program(const SMART_THERMAL_Program* p) {

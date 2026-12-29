@@ -680,3 +680,87 @@ void smart_thermal_room::profile_step() {
         _prof_n++;
     }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Room sensor check (design §11.1)                                           */
+/* ------------------------------------------------------------------------- */
+
+/* A sensor that follows the room cools toward the outdoor temperature at a constant relative
+ * rate all night. One that follows the air (hanging free, on a light panel) drops fast to the
+ * temperature of the walls and then slowly with them: its early rate is much higher than the
+ * late one. The residual radiator heat only lowers the early rate, so it cannot raise a false
+ * alarm; the sun would, hence the evening and night hours only. */
+static const uint32_t ST_SC_EARLY_S = static_cast<uint32_t>(3600);      /* after the stop */
+static const uint32_t ST_SC_EARLY_END_S = static_cast<uint32_t>(9000);
+static const uint32_t ST_SC_LATE_S = static_cast<uint32_t>(12600);
+static const uint32_t ST_SC_LATE_MIN_S = static_cast<uint32_t>(3600);   /* late window at ST_SC_MIN_DTE_C */
+static const uint16_t ST_SC_FROM_MIN = 17U * 60U;
+static const float ST_SC_MIN_DROP_C = 0.2f;    /* late drop, > 3 steps of a DS18B20 */
+static const float ST_SC_MIN_DTE_C = 8.0f;     /* difference with the outdoor temperature over the window */
+static const uint8_t ST_SC_NIGHTS = 4;         /* before any answer */
+static const uint8_t ST_SC_MEMORY = 8;         /* nights in the running mean */
+static const float ST_SC_SUSPECT = 1.4f;       /* early / late; a real room stays below ~1.15 */
+
+void smart_thermal_room::sensor_reset() {
+    _sc_phase = 4;
+    _sc_n = 0;
+    _sc_t0 = _sc_int = _sc_early = 0.0f;
+    _sc_ratio = NAN;
+}
+
+void smart_thermal_room::sensor_step(float dt_s) {
+    bool night = _local_ok && (_mod >= ST_SC_FROM_MIN || _mod < _cfg.night_end_min);
+    bool stop = _cmd != 0U || !night;
+    bool refused = _win_on || !ext_fresh();
+    if (_sc_phase == 3U && !refused) {
+        float dt_h = dt_s / 3600.0f;
+        if (!stop) _sc_int += (_xt - te_eff()) * dt_h;
+        if (stop || _cmd_off_s >= ST_SC_LATE_S + static_cast<uint32_t>(5) * static_cast<uint32_t>(3600)) {
+            // enough signal: one hour at the lowest accepted difference (less if it is colder)
+            float drop = _sc_t0 - _xt;
+            float min_int = ST_SC_MIN_DTE_C * static_cast<float>(ST_SC_LATE_MIN_S) / 3600.0f;
+            if (drop >= ST_SC_MIN_DROP_C && _sc_int >= min_int && _sc_early > 0.0f) {
+                float r = smart_thermal_clampf(_sc_early * _sc_int / drop, 0.2f, 4.0f);
+                if (_sc_n < ST_SC_MEMORY) _sc_n++;
+                _sc_ratio = smart_thermal_is_valid(_sc_ratio)
+                                ? _sc_ratio + (r - _sc_ratio) / static_cast<float>(_sc_n)
+                                : r;
+            }
+            _sc_phase = 4;
+        }
+    }
+    if (_cmd != 0U) {
+        _sc_phase = 0;  // the next stop starts a new attempt
+        return;
+    }
+    if (refused || !night) {
+        _sc_phase = 4;
+        return;
+    }
+    if (_sc_phase == 0U && _cmd_off_s >= ST_SC_EARLY_S) {
+        _sc_phase = 1;
+        _sc_t0 = _xt;
+        _sc_int = 0.0f;
+    } else if (_sc_phase == 1U) {
+        _sc_int += (_xt - te_eff()) * dt_s / 3600.0f;
+        if (_cmd_off_s >= ST_SC_EARLY_END_S) {
+            _sc_phase = 2;
+            // (drop / integral) = loss rate toward the outdoor temperature
+            _sc_early = (_sc_int >= 1.5f * ST_SC_MIN_DTE_C) ? (_sc_t0 - _xt) / _sc_int : 0.0f;
+        }
+    } else if (_sc_phase == 2U && _cmd_off_s >= ST_SC_LATE_S) {
+        _sc_phase = 3;
+        _sc_t0 = _xt;
+        _sc_int = 0.0f;
+    }
+}
+
+float smart_thermal_room::get_sensor_ratio() const { return _sc_ratio; }
+
+uint8_t smart_thermal_room::get_sensor_check() const {
+    bool k_known = conf_of(_w_k, ST_WC_K) >= 0.8f;
+    if (k_known && _k > 1.0f / SMART_THERMAL_HOUSE_TAU_LOW_H) return SMART_THERMAL_SENSOR_SUSPECT;
+    if (_sc_n < ST_SC_NIGHTS) return SMART_THERMAL_SENSOR_UNKNOWN;
+    return static_cast<uint8_t>((_sc_ratio >= ST_SC_SUSPECT) ? SMART_THERMAL_SENSOR_SUSPECT
+                                                              : SMART_THERMAL_SENSOR_OK);
+}

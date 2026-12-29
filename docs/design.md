@@ -1,7 +1,9 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.2.0** (§19: regolazione rivista dopo due giorni sull'impianto vero, livelli al
-> posto delle temperature; la 0.1.0 è la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
+> Stato: **0.2.1** (§20: due modi per finire la pre-accensione, campo supportato da 10 h e
+> controllo della sonda della stanza; §19, 0.2.0: regolazione
+> rivista dopo la prima prova su un impianto, livelli al posto delle temperature; la 0.1.0 è
+> la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
 > documento indicano le fasi di sviluppo interne (primo e terzo giro di progettazione), non
 > versioni pubblicate: la 0.1.0 le contiene entrambe. Contiene il primo giro, il secondo giro
 > di progettazione (apprendimento con casa vuota §4.4 e §5.6, export portabile §12, impulso
@@ -282,7 +284,7 @@ T_w      = (Tf_reg + Tr_reg) / 2 se appresi con le sonde, altrimenti t_flow_c
 La temperatura dell'acqua è facoltativa perché non tutti possono leggerla. Senza sonde e
 con `t_flow_c` = 0, `φ ≡ 1` e `P` resta costante: il modello funziona comunque, solo con
 una cessione un po' meno precisa al variare della temperatura della stanza.
-Nell'impianto di riferimento la mandata è impostata a 60 °C: senza sonde il valore lo passa
+Esempio con la mandata impostata a 60 °C: senza sonde il valore lo passa
 il programma principale in `t_flow_c`; con le sonde la libreria impara da sola l'acqua a
 regime.
 
@@ -539,8 +541,9 @@ minuti e le stime si falsano a vicenda. L'evento li stima **insieme**:
   `τ_rad` non si imparava più in quel modo, perché il metodo a due finestre è stato tolto;
 - costo: 7 esponenziali per `update`, circa 340 byte di stato.
 
-**Campo supportato**: `1/k` ≥ 5 h, **con o senza sonde** di mandata e ritorno. Le stanze
-normali stanno molto sopra (case abitate: 10–30 h). Criteri, verificati nei test su una
+**Campo supportato**: `1/k` ≥ **10 h** (fino alla 0.2.0: 5 h), **con o senza sonde** di mandata
+e ritorno. Le case vere stanno sopra: in inverno in maggioranza fra 15 e 55 h (§20.2). Con
+20 °C di differenza dall'esterno, 10 h vuol dire perdere 2 °C all'ora. Criteri, verificati nei test su una
 scansione di 28 giorni ripetuta con 8 semi casuali (§15):
 
 - sulla **mediana** degli 8 risultati: arrivo medio ≤ 0,25 °C, arrivo massimo ≤ 0,6 °C,
@@ -553,12 +556,12 @@ diverso e dopo qualche giorno le simulazioni si separano). Criteri tarati su una
 traiettoria passano per caso su una piattaforma e falliscono sull'altra (prima esecuzione
 del CI, §16).
 
-Sotto i 5 h la regolazione funziona ancora ma l'arrivo non è garantito. Senza sonde il
-limite è il ritardo `L`: si stima con il percorso "ombra", che usa `k` e `τ_rad`, e viene
-appreso 1–3 min alto; in una stanza che si riaccende ogni 15–20 min quell'errore pesa. Le
-sonde misurano `L` e rendono `1/k` molto più preciso fra 3 e 5 h (mediana intorno a +25 % a
-3 h), ma l'arrivo massimo resta sopra 0,6 °C: non estendono il campo supportato, lo rendono
-più robusto. Dettagli e misure in §18.8.
+Sotto i 10 h la regolazione funziona ancora, ma l'arrivo non è garantito e i test riportano i
+risultati senza verificarli. Il limite interno di apprendimento resta 2 h
+(`SMART_THERMAL_HOUSE_TAU_MIN_H`): alzarlo a 10 h non cambia nulla nelle stanze normali ma, con
+una sonda che segue l'aria, in alcuni casi blocca l'apprendimento e fa comparire false
+finestre. Un `1/k` appreso molto basso è inoltre un indizio di sonda messa male (§11.1). Misure
+delle stanze veloci in §18.8.
 
 ---
 
@@ -591,7 +594,7 @@ di 1 h solo in quelle due notti.
 2. **Guasto del sensore interno** → comportamento configurabile (§10): default OFF.
 3. **Antigelo**: `T < 5,0 °C` → ON, finché `T ≥ 5,5 °C`. Vale sopra tutto ciò che segue.
 4. **Finestra aperta attiva** (§9.5) → OFF.
-Dal punto 5 in poi vale un principio unico (*0.2.0*, dopo due giorni sull'impianto vero:
+Dal punto 5 in poi vale un principio unico (*0.2.0*, dopo la prima prova su un impianto:
 §19): **accensione e spegnimento leggono la stessa previsione, con due soglie che
 dipendono dallo stato dell'uscita**. Così c'è una vera isteresi senza memorizzare divieti:
 la previsione si ricalcola a ogni `update` con lo stato di quel minuto (temperatura, carica
@@ -612,10 +615,20 @@ il primo giorno 6 accensioni su 12 sono durate 1–2 minuti.
      pre-accensione faceva arrivare tardi. Parte solo se accendere adesso alza la stanza
      all'ora del cambio di almeno 0,05 °C: negli ultimi minuti il calore arriverebbe dopo
      il cambio (in `BASIC`: solo se il cambio è più lontano di `L` + 1 min);
-   - **finisce** quando la stanza arriva a `G`, oppure (solo in `FULL`) quando la
-     simulazione "spengo adesso" arriva a `G` entro l'ora del cambio: il calore dei
-     termosifoni basta. Riparte solo se quella previsione scende sotto `G − 0,1`.
-     In `BASIC` il modello non è ancora appreso: la pre-accensione resta fino a `G`.
+   - **finisce** all'ora del cambio, oppure prima, in `FULL`, secondo `preheat_end_mode`
+     (differenze in §9.1):
+     - **continuo** (`SMART_THERMAL_PREHEAT_END_CONTINUOUS`, default dalla 0.2.1): `G` è
+       assicurato **e** il calore residuo basta anche per il nuovo setpoint, cioè il picco
+       previsto spegnendo adesso è `≥ S_next + 0,1` (`hyst_high_c`), lo stesso criterio con
+       cui spegne la regolazione. Altrimenti resta accesa e al cambio subentra la
+       regolazione;
+     - **anticipato** (`SMART_THERMAL_PREHEAT_END_EARLY`, comportamento della 0.2.0): basta
+       che `G` sia assicurato.
+
+     `G` è assicurato quando la stanza ci è già arrivata o quando la simulazione "spengo
+     adesso" ci arriva entro l'ora del cambio.
+     In `BASIC` il modello non è ancora appreso: la pre-accensione resta fino a `G`,
+     qualunque sia il modo.
 6. **Regolazione** su `S_now`, predittiva, con soglie a `S_now ± 0,1 °C` (`hyst_low_c`,
    `hyst_high_c`); `picco` = massimo previsto restando spenti da adesso:
    - **da acceso, OFF** se `picco ≥ S_now + 0,1` (spegnimento anticipato); in `BASIC`
@@ -623,7 +636,7 @@ il primo giorno 6 accensioni su 12 sono durate 1–2 minuti.
      (`picco ≥ S_now + 0,3`): il modello non è ancora affidabile;
    - **da spento, ON** se `T` prevista a `now + L` (restando spenti) è `≤ S_now − 0,1` (in
      `BASIC` la `T` attuale) **e** il calore residuo non basta già: `picco < S_now + 0,1 − δ`
-     (in `BASIC` `picco < S_now + 0,3 − δ`). È la regola chiesta da Fabio: sotto
+     (in `BASIC` `picco < S_now + 0,3 − δ`). È la regola del picco previsto: sotto
      l'obiettivo ma con i termosifoni caldi e un picco previsto oltre l'obiettivo, la
      caldaia non si accende. `δ` = 0,05 °C è un margine interno di isteresi: senza, un
      picco che oscilla attorno alla soglia per il rumore della sonda accenderebbe e
@@ -648,8 +661,7 @@ il primo giorno 6 accensioni su 12 sono durate 1–2 minuti.
      riparte solo sotto `S_now − margine_fine − 0,1`. "Raggiunto" si azzera a ogni cambio
      di setpoint (programma, override, rientro, vacanza). Il veto serve a sfruttare
      l'inerzia di una stanza già calda, non a evitare di scaldarla: con la 0.1.0 bastava
-     arrivare a `S − 0,5` e in una fascia breve il setpoint vero diventava `S − 0,5` (il
-     26/12 una fascia da 20 °C si è fermata a 19,6–19,75);
+     arrivare a `S − 0,5` e in una fascia breve il setpoint vero diventava `S − 0,5`;
    - **niente accensioni brevi prima di un cambio verso il basso**: se il prossimo cambio
      verso il basso arriva entro `guardia_breve` (default auto = `L + τ_rad`), e
      `T ≥ S_now − tolleranza_breve` e `T ≥ S_next`, ON viene negato.
@@ -888,6 +900,25 @@ di sicurezza a 24 h). I cambi verso un livello `nopre` (§7.1) non vengono mai a
 né nella pre-accensione predittiva né in quella fissa di `BASIC`, e
 `get_preheat_start_in_min()` non li annuncia. Vacanza, override e `OFF` non hanno flag.
 
+**Fine della pre-accensione: i due modi** (`preheat_end_mode`). L'ora di inizio e
+l'obiettivo all'inizio della fascia (`G = S − margine`) sono gli stessi; cambia solo quando
+la caldaia si può fermare prima della fascia.
+
+| | Continuo (default) | Anticipato |
+| :--- | :--- | :--- |
+| Domanda | "se spengo, la regolazione dovrà riaccendere?" | "se spengo, arrivo a `S − margine` in tempo?" |
+| Si ferma quando | `G` assicurato e picco previsto ≥ `S + 0,1` | `G` assicurato |
+| All'inizio della fascia | di solito caldaia ancora accesa, poi la spegne la regolazione | di solito caldaia già spenta da qualche minuto |
+| Poi | la stanza continua a salire verso `S` | la regolazione riaccende: ritardo della caldaia e carica dei termosifoni da capo, stanza ferma vicino a `S − margine` per 20–30 min |
+| Temperatura all'inizio | `S − margine` o poco sopra | più vicina a `S − margine` |
+| Accensioni | una per fascia | spesso due |
+| Ore di caldaia | uguali o poco meno | uguali o poco più |
+
+Quando sceglierli: **continuo** nel caso normale. **Anticipato** se si vuole la caldaia
+spenta il prima possibile prima della fascia e va bene restare vicino a `S − margine` nella
+prima mezz'ora. Non fa risparmiare: il calore non dato prima si dà subito dopo. In `BASIC` e
+con i livelli `nopre` i due modi coincidono. Misure in §20.
+
 ### 9.2 Spegnimento anticipato (anti-overshoot)
 
 Vedi §6.2 punto 6.
@@ -994,11 +1025,51 @@ Getter `const`, senza effetti collaterali:
 - `get_flow_regime_c()`, `get_return_regime_c()` (mandata e ritorno a regime, NAN se ignoti);
 - `get_level_flags(idx)`;
 - `is_house_empty()` (vacanza o giornata fuori), `get_heat_power_w()`;
-- `is_window_open()`, `is_anomaly()`.
+- `is_window_open()`, `is_anomaly()`;
+- `get_sensor_check()`, `get_sensor_ratio()`: posizione della sonda della stanza (§11.1).
 
 Gli stati del filtro e le finestre di stima **non** vengono esposti. Gli accumulatori `W`
 non hanno un getter: compaiono solo nell'export del modello (riga `W`), necessari per
 replicare la stanza.
+
+### 11.1 Controllo della sonda della stanza (0.2.1)
+
+Dice se la sonda misura la stanza o solo l'aria. Una sonda appesa in aria, o su un pannello
+leggero, a caldaia spenta scende in fretta verso la temperatura dei muri e poi lentamente
+insieme a loro: due velocità, mentre il modello ne ha una (§18.9.1). Una sonda su un muro
+interno segue tutta la stanza e la velocità relativa resta costante per tutta la notte.
+
+**Misura.** Dopo ogni spegnimento, con la temperatura esterna valida, si confronta la
+dispersione relativa verso l'esterno (calo diviso per `∫(T − T_ext) dt`) in due finestre:
+
+- **iniziale**: da 1 h a 2,5 h dopo lo spegnimento;
+- **tardiva**: da 3,5 h dopo fino alla riaccensione, a `night_end_min` o a 8,5 h; valida con un
+  calo di almeno 0,2 °C e almeno 8 °C·h di differenza accumulata.
+
+Solo fra le 17:00 e `night_end_min` (il sole rallenterebbe la finestra tardiva e darebbe un
+falso allarme); niente finestra aperta, salti del tempo o guasti. Il calore residuo dei
+termosifoni può solo abbassare il rapporto, quindi non dà falsi allarmi.
+`get_sensor_ratio()` è la media di iniziale / tardiva sulle ultime notti (peso 1/8).
+
+**Risposta** (`get_sensor_check()`):
+
+| Valore | Condizione |
+| :--- | :--- |
+| `SMART_THERMAL_SENSOR_UNKNOWN` | meno di 4 notti utili |
+| `SMART_THERMAL_SENSOR_OK` | rapporto sotto 1,4 |
+| `SMART_THERMAL_SENSOR_SUSPECT` | rapporto ≥ 1,4, oppure `1/k` appreso con fiducia sotto 8 h (`SMART_THERMAL_HOUSE_TAU_LOW_H`) |
+
+La soglia su `1/k` è 8 h e non 10 perché una stanza vera da 10 h viene appresa fra 9 e 11.
+
+**Limiti.** È solo informativo: non cambia regolazione né apprendimento. `SUSPECT` vuol dire
+"controlla la posizione": non distingue una sonda messa male da una stanza davvero leggera. Se
+la caldaia riparte sempre entro 4–5 ore di notte (stanza poco isolata, livello notturno alto)
+non ci sono notti utili e resta `UNKNOWN`. Non si salva: dopo un riavvio servono altre 4 notti.
+
+**Soglia.** Case simulate a una velocità: 0,5–1,0; a due velocità ma ben collegate: 0,9–1,14;
+sonda in aria: 1,8–3,3. Misure in campo: circa 1,1 con la
+sonda su un muro interno; con la sonda in aria media 1,8, ma singole notti da 0,9 a 2,5: una
+notte sola non basta, da qui la media.
 
 ---
 
@@ -1085,8 +1156,7 @@ Le funzioni non chiamate non vengono collegate (`--gc-sections`), quindi non ser
 
 ## 13. Multi-zona (predisposizione, non implementato in v0.1)
 
-Caso reale: soggiorno-cucina (centralina e apprendimento) e bagno (secondo termostato)
-condividono la caldaia e il circuito.
+Caso previsto: due zone, ognuna con il suo termostato, condividono la caldaia e il circuito.
 
 - **v0.1**: ogni `smart_thermal_room` è indipendente. L'ingresso `heat_actual` permette a
   una stanza di sapere che il riscaldamento era acceso per un'altra causa, e quindi di
@@ -1104,6 +1174,7 @@ condividono la caldaia e il circuito.
 | :--- | :--- | :--- |
 | `arrival_margin_c` | 0,5 | obiettivo `S − margine` all'ora di inizio fascia |
 | `max_preheat_min` | 240 | 0 = disattivato (limite di sicurezza 24 h) |
+| `preheat_end_mode` | continuo | `SMART_THERMAL_PREHEAT_END_CONTINUOUS` / `_EARLY`, fine della pre-accensione (§9.1); un valore sconosciuto vale continuo |
 | `hyst_low_c` / `hyst_high_c` | 0,1 / 0,1 | soglie ON/OFF attorno al setpoint |
 | `min_on_s` / `min_off_s` | 0 / 0 | disattivati |
 | `anomaly_hold_min_min` / `_max_min` | 60 / 120 | blocco dell'apprendimento in base alla gravità |
@@ -1176,7 +1247,10 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   case verificate, comprese la casa lenta (50 h) e la media (30 h); fascia di 90 minuti e
   override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
   livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
-  sostituito). 273 verifiche, circa 40 s.
+  sostituito). Dalla 0.2.1 (§20): pause della caldaia a inizio fascia (spenta nei 30 min
+  prima del cambio, riaccesa entro 30 min dopo) e ore di caldaia nei due modi di fine della
+  pre-accensione; controllo della sonda della stanza (§11.1). Stanze sotto 10 h solo
+  riportate. 303 verifiche, circa un minuto.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1241,7 +1315,7 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    4,2 min (veri 18 h, 3,2, 35 min, 3 min). Il confronto con la scheda va quindi fatto
    sulle metriche, non riga per riga oltre i primi giorni.
 3. Helper multi-zona `smart_thermal_group` (§13).
-4. Verifica sull'impianto reale delle sonde: impulso sul ritorno di regime, `L` misurato,
+4. Verifica in campo delle sonde: impulso sul ritorno di regime, `L` misurato,
    carica misurata e taratura di `h_cut`.
 5. Job CI su Linux (§15). Prima esecuzione (20/12/2026): il core compila senza avvisi con
    g++ 15 a 64 bit; i test si fermavano su un `/*` dentro un commento (`-Wcomment`,
@@ -1271,10 +1345,12 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    `ScheduleText` e `SimulatedRoom` con il rimedio, nulla con gcc 16.1 senza rimedio. A
    indagine chiusa si decide se tenerlo.
    Il rimedio nella libreria resta comunque, finché Arduino distribuisce la 7.3.
-7. Stanze sotto il campo supportato (`1/k` < 5 h, §5.7): senza sonde `L` stimato alto; con
-   le sonde il modello è più preciso ma l'arrivo massimo supera 0,6 °C e sotto 3 h il
-   ritorno di regime non si impara. Considerate al limite: regolazione funzionante, arrivo
-   non garantito.
+7. Stanze sotto il campo supportato (`1/k` < 10 h, §5.7): regolazione funzionante, arrivo non
+   garantito.
+8. Stanze a due velocità (sonda in aria o stanza davvero leggera, §20.2): l'arrivo resta nei
+   criteri, ma l'apprendimento è sospeso per anomalie fino al 15–20 % del tempo e il modo
+   continuo non sempre evita le pause (§20). Prima si sposta la sonda; valutare un modello
+   migliore solo se serve davvero.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -1299,7 +1375,12 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 
 ## 18. Terzo giro di progettazione (v0.2): discussione e misure
 
-Nasce dal confronto con il fork "mansarda" (stanza in mansarda con contabilizzazione di
+> **Nota (0.2.1)**: questo giro prendeva per buono un `1/k` di circa 2,5–3 h dichiarato per una
+> stanza. Le misure viste dopo dicono altro: era il tempo con cui l'aria torna alla
+> temperatura dei muri, visto da una sonda in aria (§20.2). Le correzioni per le stanze veloci
+> restano, perché rendono la libreria più robusta.
+
+Nasce dal confronto con un fork della libreria (stanza singola con contabilizzazione di
 zona: mandata, ritorno, portata e potenza misurate) e dal benchmark su Mega. È
 **implementato** e riportato nelle sezioni relative (§3, §4, §5, §7, §9, §11, §12, §14,
 §15); qui restano la proposta, le alternative scartate e le misure che hanno guidato le
@@ -1514,7 +1595,7 @@ costante della casa che scende; `P` aumentato per poter mantenere 21 °C):
 | 3 h | 0,40 / 0,83 | 25 (iniziale) | mai appreso; anomalie e finestre false |
 | 2,5 h | 0,34 / 0,94 | 25 (iniziale) | come sopra |
 
-Con anche `τ_rad` breve (11 min) e `P` alto, come nella mansarda del fork, va peggio:
+Con anche `τ_rad` breve (11 min) e `P` alto, come nella stanza del fork, va peggio:
 arrivo 1,29 / 4,46 °C, `1/k`, `P` e `τ_rad` mai appresi, stanza bloccata da anomalie o
 finestre false per il **61 % del tempo**.
 
@@ -1523,7 +1604,7 @@ viene appreso sistematicamente alto: il modello è sbagliato anche dove il risul
 sembra buono. Sotto 3 h non si impara nulla. Per questo il solo abbassamento del limite
 a 1 h non basta.
 
-Il fork "mansarda" funziona perché parte da parametri stimati fuori dalla libreria e
+Il fork funziona perché parte da parametri stimati fuori dalla libreria e
 inietta la fiducia a mano (`W k=4 P=3 tau=4 L=4`): conferma che la libreria, da sola, non
 impara una stanza così.
 
@@ -1891,6 +1972,9 @@ leggera e il suo tempo di scambio con la parte pesante. Errore all'arrivo medio 
 - **La posizione della sonda sposta ancora verso la zona sicura**: contro un muro
   interno, lontano da termosifoni e pareti esterne, misura una temperatura vicina a
   quella della parte pesante.
+- **Non è un caso solo teorico** (0.2.1): in una stanza misurata con la sonda in aria la parte
+  leggera scambia con quella pesante in 2–3 ore, fuori dalla zona sicura (§20.2). I due punti
+  sopra valgono per una sonda posata su un muro interno.
 - **Cappotto interno**: la parte pesante dietro l'isolante è collegata lentamente ma sta
   "fuori" dalla stanza, come un contorno. Il caso diventa una stanza a un nodo con `1/k`
   basso: è il problema di §18.8, non quello del nodo massa.
@@ -1977,40 +2061,35 @@ sette sistemi 3×3. La simulazione per il preriscaldo non cambia, quindi i picch
 
 ---
 
-## 19. Quarto giro (0.2.0): prima prova sull'impianto vero
+## 19. Quarto giro (0.2.0): prima prova su un impianto
 
-Due giorni di funzionamento con la 0.1.0 nella casa di riferimento (Mega, un `update` al
-minuto, DS18B20 a 12 bit, `max_preheat_min` 360, `t_flow_c` 70). Report e registro restano
-nel progetto principale: il registro contiene dati di una casa abitata e **non va copiato
-in questo repository**; i test usano sequenze simulate.
+Difetti emersi usando la 0.1.0 su un impianto. I registri non stanno in questo repository, che
+è pubblico: qui ci sono solo le conclusioni, e i test usano case simulate.
 
 ### 19.1 Difetti trovati
 
 1. **Accensioni brevi in regolazione**: da spento si accendeva con la temperatura (in
    `BASIC` `T ≤ S − 0,1`, in `FULL` la `T` prevista a `L`), da acceso si spegneva con il
    picco. Con i termosifoni carichi e la stanza appena sotto la soglia valevano entrambe:
-   il primo giorno, in `BASIC`, 6 accensioni su 12 sono durate 1–2 minuti.
+   molte accensioni duravano 1–2 minuti.
 2. **Pre-accensione senza margine**: cominciava con `T < G` e finiva con `T ≥ G`; ogni passo
    della sonda accendeva o spegneva.
 3. **Fine fascia**: lo stesso confronto `predict_T_at(fine) ≥ S − margine` fermava e
    impediva di ripartire; in una casa lenta la previsione resta per ore vicino alla soglia
-   e il rumore della sonda, attraverso `q`, la fa oscillare (nella simulazione della casa
-   vera 270 accensioni brevi su 277 finivano così).
+   e il rumore della sonda, attraverso `q`, la fa oscillare (in simulazione quasi
+   tutte le accensioni brevi della casa lenta finivano così).
 4. **Obiettivo mai raggiunto**: il veto di fine fascia agiva anche prima che la stanza fosse
-   arrivata al setpoint; in una fascia da 20 °C di 90 minuti la stanza si è fermata a
-   19,6–19,75, e lo stesso è successo con un override di un'ora.
+   arrivata al setpoint; in una fascia breve la stanza si fermava vicino a
+   `S − 0,5`, e lo stesso con un override di un'ora.
 5. Falsa finestra con la sonda tenuta in mano (salita di 1 °C in 3 minuti e ritorno):
    **non si interviene nella libreria**. È un "salto impossibile" che il programma deve
    scartare (§3); così spariscono anche gli effetti collaterali (`q` a +3,2 °C/h, picco
    previsto a 23 °C).
 
-Il rifacimento delle decisioni sul PC con il registro vero coincide con l'impianto nel
-98,6 % dei minuti.
-
 ### 19.2 Decisioni
 
 - Principio unico: stessa previsione per accendere e spegnere, soglie diverse per stato
-  dell'uscita, nessun divieto memorizzato (§6.2). Regola di Fabio: sotto l'obiettivo, con i
+  dell'uscita, nessun divieto memorizzato (§6.2). Regola del picco previsto: sotto l'obiettivo, con i
   termosifoni caldi e un picco previsto oltre l'obiettivo, la caldaia non si accende; vale
   in `BASIC` e in `FULL`.
 - Rete di sicurezza sul divieto: non vale con la stanza più di 0,3 °C sotto il setpoint.
@@ -2020,9 +2099,9 @@ Il rifacimento delle decisioni sul PC con il registro vero coincide con l'impian
 - Tempi minimi a 0 di default; i test contano le accensioni brevi.
 - Livelli al posto delle temperature nelle API (§8).
 
-### 19.3 Proposta di partenza e misure del progetto principale
+### 19.3 Proposta di partenza e misure
 
-Prima patch del progetto principale (modifiche 1–4 senza `δ`, rete di sicurezza e fine
+Prima patch proposta (modifiche 1–4 senza `δ`, rete di sicurezza e fine
 della pre-accensione), simulazione con 4 sequenze casuali, 50 giorni utili, modo `FULL`
 (accensioni brevi = fino a 3 minuti, al giorno):
 
@@ -2085,4 +2164,73 @@ minima 5,1 KB (5,2), Benchmark 2084 byte di RAM e 56,8 KB di flash. Errore all'a
 giorno 3: medio 0,04 °C, massimo 0,32 (0,14 e 0,33 con la 0.1.0). Modello finale identico al
 PC a meno dell'ultima cifra (`1/k` 18,58 h, `P` 3,149, `τ` 32,92 contro 32,93 min, `L`
 4,68). Controllo del disassemblato sulle build per Mega degli esempi: nessuna occorrenza.
+
+---
+
+## 20. Pre-accensione continua, campo supportato e controllo della sonda (0.2.1)
+
+### 20.1 Pausa della caldaia a inizio fascia
+
+Difetto emerso usando la 0.2.0. La fine anticipata della pre-accensione, aggiunta nella 0.2.0,
+guardava solo `G = S − margine`: la caldaia si spegneva qualche minuto prima della fascia, la
+stanza arrivava a `G` come previsto, ma al cambio il setpoint diventava `S`, il calore
+residuo non bastava e la regolazione riaccendeva. Un'accensione in più e la stanza ferma per
+circa 25 minuti, senza risparmio.
+
+Decisione: due modi distinti in configurazione, `preheat_end_mode`, con **continuo** come
+default e il comportamento della 0.2.0 ancora disponibile come **anticipato** (§6.2, §9.1).
+Chi aggiorna dalla 0.2.0 senza toccare la configurazione passa al modo continuo.
+
+Test nativi, 8 semi, 192 inizi di fascia per riga (arrivo: scarto assoluto da
+`S − margine`, mediana del medio / massimo):
+
+| Casa (`1/k`; `P`; `τ`) | Modo | Pause | Ore di caldaia al giorno | Arrivo |
+| :--- | :--- | :--- | :--- | :--- |
+| lenta (50 h; 1,3; 26) | anticipato | 155 | 5,65 | 0,02 / 0,12 |
+| | continuo | 0 | 5,56 | 0,08 / 0,18 |
+| media (30 h; 2,0; 25) | anticipato | 164 | 6,41 | 0,02 / 0,14 |
+| | continuo | 0 | 6,32 | 0,09 / 0,24 |
+| riferimento (18 h; 3,2; 35) | anticipato | 141 | 7,15 | 0,04 / 0,24 |
+| | continuo | 9 | 7,08 | 0,12 / 0,28 |
+
+- Lo scarto medio all'arrivo sale perché la stanza arriva un po' **sopra** `S − margine`,
+  verso `S`: è l'effetto voluto, non un ritardo.
+- Le pause rimaste nella casa di riferimento sono casi al limite: il picco previsto passa
+  appena la soglia, si spegne pochi minuti prima del cambio e la previsione cala di 0,05 °C
+  o più.
+- Con una `P` creduta 0,7 volte il vero (simulazione a parte) il modo
+  continuo non spreca: ore di caldaia uguali o minori e meno tempo sotto il setpoint.
+  Limitarlo agli ultimi minuti prima del cambio era peggio.
+- **Effetto sull'apprendimento**: con meno pause ci sono meno raffreddamenti da cui
+  imparare. Si vede solo nelle stanze molto veloci: a 5 h senza sonde `1/k` appreso passa da
+  6,0–6,1 h a 6,2–6,5 h. Da 8 h in su la differenza è trascurabile.
+
+Insieme: ogni modifica del programma (`set_level`, `set_day`, `copy_day`, `clear_day`)
+annulla la pre-accensione in corso, come già facevano `parse_line` e `set_program`: con il
+modo continuo la pre-accensione dura di più e non deve inseguire un obiettivo vecchio.
+
+### 20.2 Quanto vale davvero `1/k`
+
+`1/k` è la costante di tempo con cui la stanza, a riscaldamento spento e senza apporti, tende
+alla temperatura esterna: `T(t) = T_ext + (T_0 − T_ext)·e^(−k·t)`.
+
+**Case vere, in inverno:** oltre 10.000 case con termostato connesso (Canada e USA) in
+maggioranza 15–55 h; Regno Unito, mediana 30,6 h dai consumi e 44,4 h su 742 case con
+temperatura interna misurata; singole case svedesi 27, 34 e 53 h. Fonti:
+<https://surface.syr.edu/ibpc/2018/posters/17>, <https://arxiv.org/html/2405.10450v1>,
+<https://liu.diva-portal.org/smash/get/diva2:893577/FULLTEXT01.pdf> (la prima e la terza lette
+solo in sintesi). Riguardano case intere; una stanza singola può stare un po' più in basso.
+
+**Il caso del fork.** I circa 3 h dichiarati hanno portato a lavorare sulle stanze veloci
+(§18.8). I raffreddamenti notturni misurati in quella stanza danno invece circa 40–60 h verso
+l'esterno a notte inoltrata, e meno nelle prime ore. Se si lascia libera la temperatura finale
+esce una costante di poche ore, ma verso la temperatura dei muri: la sonda è in aria e vede due
+velocità.
+
+Stanze simulate con quello schema: la libreria impara `1/k` fra 25 e 36 h e arriva nei criteri
+(medio ≤ 0,19 °C, massimo ≤ 0,42), senza false finestre. Restano le anomalie e le pause del
+punto aperto 8 (§16).
+
+**Decisioni:** campo supportato da 10 h (§5.7), limite interno di apprendimento invariato,
+controllo della sonda (§11.1).
 

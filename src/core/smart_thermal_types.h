@@ -29,7 +29,8 @@
 #define SMART_THERMAL_MINUTES_PER_DAY   1440U
 #define SMART_THERMAL_MINUTES_PER_WEEK  static_cast<uint32_t>(10080)
 #define SMART_THERMAL_PROFILE_SLOTS     24    /**< hourly internal-gain profile */
-#define SMART_THERMAL_HOUSE_TAU_MIN_H   2.0f  /**< shortest plausible house time constant 1/k (h) */
+#define SMART_THERMAL_HOUSE_TAU_MIN_H   2.0f  /**< lowest house time constant 1/k that can be learned (h) */
+#define SMART_THERMAL_HOUSE_TAU_LOW_H   8.0f  /**< a learned 1/k below this is not plausible: check the sensor (h) */
 #define SMART_THERMAL_POWER_MAX_C_H     20.0f /**< largest plausible radiator power P (°C/h): a fast room needs a large P */
 
 #define SMART_THERMAL_PROGRAM_MAGIC     0x5350U /* "SP" */
@@ -135,6 +136,22 @@ enum SMART_THERMAL_Err {
 enum SMART_THERMAL_FaultMode {
     SMART_THERMAL_FAULT_OFF = 0,       /**< output off while the room sensor is missing */
     SMART_THERMAL_FAULT_DUTY           /**< fixed duty cycle (blind antifreeze) */
+};
+
+/** Room sensor check from the night cooling curves (get_sensor_check(), design §11.1). */
+enum SMART_THERMAL_SensorCheck {
+    SMART_THERMAL_SENSOR_UNKNOWN = 0,  /**< not enough nights yet */
+    SMART_THERMAL_SENSOR_OK,           /**< the reading follows the whole room */
+    SMART_THERMAL_SENSOR_SUSPECT       /**< it follows the air or a light part of the room: check
+                                            its position (or the room really is very light) */
+};
+
+/** When a preheat ends before the change time (config preheat_end_mode, design §6.2, §9.1). */
+enum SMART_THERMAL_PreheatEnd {
+    SMART_THERMAL_PREHEAT_END_CONTINUOUS = 0, /**< residual heat also enough for the new setpoint:
+                                                   no boiler pause at the start of the period */
+    SMART_THERMAL_PREHEAT_END_EARLY           /**< residual heat enough for setpoint - arrival margin:
+                                                   earliest stop, the boiler may restart at the change */
 };
 
 enum SMART_THERMAL_OverrideType {
@@ -254,6 +271,7 @@ typedef struct {
     float    init_power_c_h;       /**< initial P */
     float    init_tau_rad_min;     /**< initial radiator time constant */
     float    init_delay_min;       /**< initial boiler delay */
+    uint8_t  preheat_end_mode;     /**< SMART_THERMAL_PreheatEnd (not used in BASIC mode) */
 } SMART_THERMAL_Config;
 
 /** Callback used by print_program(): receives one '\0' terminated line, no newline. */

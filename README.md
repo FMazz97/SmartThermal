@@ -10,6 +10,9 @@ self-learning thermal model of the room, and uses it to:
 - **start heating early** so that at the start of each comfort period the room is at
   `setpoint - 0.5 °C` (configurable), taking into account how fast the room cools, the
   temperature gap and the outdoor temperature;
+- **hand over smoothly** at the start of the period: the preheat ends early only when the
+  heat left in the radiators is also enough for the setpoint, so the boiler does not stop and
+  start again (selectable, see [Preheat end](#preheat-end));
 - **stop heating early** before the residual heat of the radiators pushes the room over
   the setpoint, and **not start** while that heat is still enough: switch-on and switch-off
   read the same prediction, so there are no short heating bursts;
@@ -37,7 +40,7 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   charge and internal gains, so close restarts with warm radiators are handled.
 - `k`, `P` and `tau` are also identified **together** at every heating cycle, against seven
   virtual radiators simulated in the background: fast rooms (internal insulation, attics)
-  are learned too. Supported range: house time constant from 5 h, with or without
+  are learned too. Supported range: house time constant from 10 h, with or without
   flow/return probes; with probes the learned model is more accurate in faster rooms
   (details in the design document).
 - Open-window detection (heating off, automatic resume): the room must lose heat at least
@@ -171,6 +174,47 @@ you know it (0 = unknown): the radiator output then depends on the room temperat
 (`getFlowRegime()`, `getReturnRegime()`). The pump is assumed to run whenever the heating is
 really on. Keep thermostatic valves in the controlled room open (or above the setpoint):
 when they close, the water temperature overrates the heat given to the room.
+
+## Preheat end
+
+The preheat aims at `setpoint - arrival_margin_c` at the start of the period.
+`SMART_THERMAL_Config::preheat_end_mode` chooses when the boiler may stop before that time:
+
+| | `SMART_THERMAL_PREHEAT_END_CONTINUOUS` (default) | `SMART_THERMAL_PREHEAT_END_EARLY` |
+| :--- | :--- | :--- |
+| Stops when the residual heat is enough for | the setpoint of the new period | setpoint - margin at the start |
+| At the start of the period | usually still heating, then regulation takes over | usually already off, then on again |
+| Room in the first half hour | keeps rising to the setpoint | stays near setpoint - margin for 20-30 min |
+| Boiler starts | one per period | often two |
+
+The start time of the preheat is the same, and `EARLY` (the behaviour of 0.2.0) does not save
+boiler hours: use it only if you want the boiler off as soon as possible before the period.
+Until the model is trusted (basic mode) the setting has no effect.
+
+```cpp
+SMART_THERMAL_Config cfg;
+SmartThermal::defaultConfig(&cfg);
+cfg.preheat_end_mode = SMART_THERMAL_PREHEAT_END_EARLY;
+room.begin(&cfg);
+```
+
+## Sensor position
+
+Put the room sensor on an **internal wall**, about 1.5 m high, away from radiators, sun,
+draughts and external walls. A sensor hanging in the air follows the air, which cools to the
+temperature of the walls within a few hours, and the model has a single speed.
+
+`getSensorCheck()` tells whether the reading follows the whole room. On nights with the heating
+off it compares the cooling just after the stop with the cooling some hours later:
+
+| Result | Meaning |
+| :--- | :--- |
+| `SMART_THERMAL_SENSOR_UNKNOWN` | fewer than 4 useful nights (at least about 4.5 h off, outdoor temperature needed) |
+| `SMART_THERMAL_SENSOR_OK` | the room cools at one speed |
+| `SMART_THERMAL_SENSOR_SUSPECT` | two speeds, or a learned time constant below 8 h: check the position (or the room really is very light) |
+
+`getSensorRatio()` is the measured ratio (about 1 = good, 1.4 or more = suspect). It is
+information only: regulation and learning do not change. It restarts after a reboot.
 
 ## Text format
 
