@@ -151,6 +151,17 @@ static void house_init(house* hs, float k, float p, float tau, float t0) {
     hs->ret = t0;
 }
 
+static uint32_t g_noise_rng = 7;
+/* about gaussian, sigma 1; its own sequence, so the noise does not change the house */
+static float gauss() {
+    float a = -6.0f;
+    for (int i = 0; i < 12; i++) {
+        g_noise_rng = g_noise_rng * 1103515245u + 12345u;
+        a += static_cast<float>((g_noise_rng >> 16) & 0x7FFF) / 32767.0f;
+    }
+    return a;
+}
+
 static uint32_t g_rng = 12345;
 static float frand() {
     g_rng = g_rng * 1103515245u + 12345u;
@@ -236,6 +247,7 @@ struct metrics {
     int   report_days;
     int   unreached;          // setpoint periods >= 30 min never reached (S - 0.1) with the heating off at the end
     int   cold_off_max;       // longest run of minutes below S - 0.3 with the heating off
+    int   win_delay;          // minutes from the opening (sim_opts win_*) to the detection, -1 = missed
     int   ups;                // upward setpoint changes
     int   pauses;             // ... with the heating off within 30 min before and on again within 30 min after
     int   on_min;             // minutes with the heating on
@@ -273,6 +285,9 @@ struct sim_opts {
                                  // 3 latest reading with isolated NAN minutes
     bool  block_signal;          // heat_blocked given to the library (DHW priority)
     bool  no_learning;           // learning disabled (wrong model kept, diagnosis of the safety net)
+    float noise_c;               // noise of the room probe before the quantisation (sigma)
+    int   win_day, win_min;      // win_k > 0: a window open for 15 min from this day and minute
+    float win_k;                 // its extra loss (1/h)
     uint8_t preheat_end;         // SMART_THERMAL_PreheatEnd
     int   ovr_day;               // > 0: override at comfort_c + 0.3 for 60 min at 08:30 of that day
     int   away_day;              // > 0: day out from 08:00 at 16 C until away_ret_min ...
@@ -323,6 +338,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
 
     memset(m, 0, sizeof(*m));
     m->ret_err = NAN;
+    m->win_delay = -1;
     m->report_days = days - report_from_day;
     float reads[10];
     int read_head = 0, read_n = 0;
@@ -367,6 +383,8 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         }
 
         hs.window_k = 0.0f;
+        bool win = o != NULL && o->win_k > 0.0f && day == o->win_day && mod >= o->win_min && mod < o->win_min + 15;
+        if (win) hs.window_k = o->win_k;
         if (window_event && day == 9 && mod >= 7 * 60 + 40 && mod < 7 * 60 + 55) hs.window_k = 2.5f;
 
         // plant: 6 sub-steps of 10 s; the probe is read every 30 s (DS18B20 quantisation)
@@ -375,7 +393,8 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             house_step(&hs, out, te, q, 1.0f / 6.0f);
             blocked = blocked || hs.blocked;
             if (s == 2 || s == 5) {
-                reads[read_head] = floorf(hs.t / 0.0625f + 0.5f) * 0.0625f;
+                float read = hs.t + ((o != NULL && o->noise_c > 0.0f) ? o->noise_c * gauss() : 0.0f);
+                reads[read_head] = floorf(read / 0.0625f + 0.5f) * 0.0625f;
                 read_head = (read_head + 1) % 10;
                 if (read_n < 10) read_n++;
             }
@@ -416,6 +435,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             printf("  restart day %d %02d:%02d (T %.2f, radiators h %.2f)\n", day, mod / 60, mod % 60, hs.t, hs.h);
         }
         out = room.update(in);
+        if (win && m->win_delay < 0 && room.is_window_open()) m->win_delay = mod - o->win_min + 1;
         since_real_win = (hs.window_k > 0.0f) ? 0 : since_real_win + 1;
         if (room.is_anomaly()) anomaly_min++;
         if (room.is_window_open() && since_real_win > 60) {
@@ -1474,6 +1494,76 @@ static void test_sensor_check() {
     CHECK(!smart_thermal_is_valid(room.get_sensor_ratio()), "sensor ratio without the outdoor temperature");
 }
 
+/* Speed of the open window detection (design §9.5, §21) */
+static bool window_seen(const float* t, int n) {
+    smart_thermal_room room;
+    room.parse_line("L Comfort 20", NULL);
+    room.parse_line("D All 06:00=Comfort", NULL);
+    room.parse_line("M Th=30.0 P=2.0 tau=25.0 L=3.0 Ld=1.0 Tev=nan hc=0.330", NULL);
+    room.parse_line("W k=80 P=60 tau=80 L=80 Tev=0 hc=0", NULL);
+    clk c = {300000u, 1440 + 12 * 60};
+    for (int i = 0; i < 30; i++) clk_step(room, &c, 20.0f);
+    for (int i = 0; i < n; i++) {
+        clk_step(room, &c, t[i]);
+        if (room.is_window_open()) return true;
+    }
+    return false;
+}
+
+static void test_window_delay() {
+    printf("[open window: detection delay and noise]\n");
+    const float opened[] = {19.9375f, 19.6875f, 19.4375f};  // detected before the 8 min slope can
+    const float glitch[] = {19.5f, 20.0f, 20.0f, 20.0f, 20.0f};
+    const float jitter[] = {19.8125f, 20.0f, 19.75f, 20.0625f, 19.75f, 19.9375f, 19.6875f, 20.0f};
+    const float slow[] = {20.0f, 19.9375f, 19.9375f, 19.9375f, 19.875f, 19.875f, 19.875f, 19.8125f, 19.8125f, 19.8125f};
+    CHECK(window_seen(opened, 3), "window opened: seen within 3 min");
+    CHECK(!window_seen(glitch, 5), "one wrong reading is not a window");
+    CHECK(!window_seen(jitter, 8), "noise is not a window");
+    CHECK(!window_seen(slow, 10), "slow cooling is not a window");
+
+    struct { float tau_h, p, tau; } const h[] = {{50.0f, 1.3f, 26.0f}, {18.0f, 3.2f, 35.0f}, {10.0f, 3.2f, 35.0f}};
+    const int at[] = {7 * 60 + 40, 13 * 60, 18 * 60 + 30};
+    for (unsigned i = 0; i < 3; i++) {
+        for (int strong = 1; strong >= 0; strong--) {
+            int worst = 0, missed = 0, false_min = 0;
+            float sum = 0.0f;
+            for (unsigned j = 0; j < 9; j++) {
+                sim_opts o = base_opts();
+                o.k = 1.0f / h[i].tau_h;
+                o.p = h[i].p;
+                o.tau = h[i].tau;
+                o.noise_c = 0.02f;
+                o.seed = SEED_LIST[j / 3];
+                o.win_day = 16;
+                o.win_min = at[j % 3];
+                o.win_k = strong ? 2.0f : 0.8f;
+                metrics m;
+                smart_thermal_room room;
+                run_house(NULL, 21, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+                if (m.win_delay < 0) missed++;
+                if (m.win_delay > worst) worst = m.win_delay;
+                sum += static_cast<float>(m.win_delay) / 9.0f;
+                false_min += m.false_win_min;
+            }
+            printf("  1/k %2.0f h, window %.1f/h: delay mean %.1f worst %d min, missed %d, false %d min\n", h[i].tau_h,
+                   strong ? 2.0f : 0.8f, sum, worst, missed, false_min);
+            CHECK(missed == 0 && sum <= 3.0f && worst <= 5, "1/k %.0f h: window delay %.1f/%d min, missed %d",
+                  h[i].tau_h, sum, worst, missed);
+            CHECK(false_min == 0, "1/k %.0f h: false window %d min", h[i].tau_h, false_min);
+        }
+        // a noisy probe: no false window in 28 days
+        sim_opts o = base_opts();
+        o.k = 1.0f / h[i].tau_h;
+        o.p = h[i].p;
+        o.tau = h[i].tau;
+        o.noise_c = 0.04f;
+        metrics m;
+        smart_thermal_room room;
+        run_house(NULL, 28, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+        CHECK(m.false_win_min == 0, "1/k %.0f h, noisy probe: false window %d min", h[i].tau_h, m.false_win_min);
+    }
+}
+
 int main() {
     test_schedule();
     test_overrides();
@@ -1492,6 +1582,7 @@ int main() {
     test_wrong_model();
     test_preheat_end();
     test_sensor_check();
+    test_window_delay();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

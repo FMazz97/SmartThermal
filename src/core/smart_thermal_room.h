@@ -255,6 +255,7 @@ class smart_thermal_room {
     /* ---- learning and detection (smart_thermal_learn.cpp) ---- */
     void ring_push(uint32_t mono, float t);
     bool ring_slope(float* slope_c_h, float* t_max) const;
+    bool ring_drop(float* drop, float* minutes) const;
     void detect(float dt_s, float t);
     bool learning_allowed() const;
     void learn(float dt_s, float t);

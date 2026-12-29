@@ -108,6 +108,38 @@ bool smart_thermal_room::ring_slope(float* slope_c_h, float* t_max) const {
 /* Window and anomaly detection                                               */
 /* ------------------------------------------------------------------------- */
 
+/* Sudden drop over the last ~3 minutes (design §9.5), measured from the lowest reading of the
+ * minutes before: noise goes up and down, a window only down. True for a steady fall (no
+ * rise, at least two falling steps), so a single wrong reading is not enough. */
+bool smart_thermal_room::ring_drop(float* drop, float* minutes) const {
+    if (_ring_n < 5U) return false;
+    uint8_t newest = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U) % RING);
+    float now = _ring_t[newest];
+    float next = now;       // the reading after the one examined
+    float low = 0.0f;
+    uint8_t falls = 0;
+    uint8_t before = 0;     // readings older than the 3 minutes
+    for (uint8_t i = 1; i < _ring_n; i++) {
+        uint8_t idx = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U - i) % RING);
+        uint32_t age = _ring_m[newest] - _ring_m[idx];
+        float y = _ring_t[idx];
+        if (before == 0U) {
+            if (age > static_cast<uint32_t>(270)) return false;  // readings missing
+            if (y < next - 0.01f) return false;                  // it rose in between
+            if (y > next + 0.01f) falls++;
+            next = y;
+        }
+        if (age >= static_cast<uint32_t>(150)) {
+            if (age > static_cast<uint32_t>(600)) break;
+            if (before == 0U) *minutes = static_cast<float>(age) / 60.0f;
+            if (before == 0U || y < low) low = y;
+            before++;
+        }
+    }
+    *drop = low - now;
+    return falls >= 2U && before >= 3U;
+}
+
 void smart_thermal_room::detect(float dt_s, float t) {
     uint32_t dt = static_cast<uint32_t>(dt_s);
     float slope = 0.0f;
@@ -143,7 +175,15 @@ void smart_thermal_room::detect(float dt_s, float t) {
             } else {
                 _win_cond_s = 0;
             }
-            if (_win_cond_s >= static_cast<uint32_t>(180)) {
+            // fast path: the whole window_drop_c within about 3 minutes, beyond what the room
+            // could lose by itself; the slope above stays for a window ajar
+            float drop = 0.0f, mins = 0.0f;
+            bool fast = false;
+            if (_win_block_s == 0U && !_blk_hold && ring_drop(&drop, &mins)) {
+                float own = (_k * dte + u_k) * mins / 60.0f;
+                fast = drop >= _cfg.window_drop_c + own && drop >= _cfg.window_slope_c_h * mins / 60.0f + own;
+            }
+            if (fast || _win_cond_s >= static_cast<uint32_t>(180)) {
                 _win_on = true;
                 _win_s = 0;
                 _win_rec_s = 0;

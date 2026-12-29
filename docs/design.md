@@ -1,6 +1,6 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.2.1** (§20: due modi per finire la pre-accensione, campo supportato da 10 h e
+> Stato: **0.2.2** (§21: finestra aperta rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
 > controllo della sonda della stanza; §19, 0.2.0: regolazione
 > rivista dopo la prima prova su un impianto, livelli al posto delle temperature; la 0.1.0 è
 > la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
@@ -937,8 +937,19 @@ Approccio tipico delle valvole termostatiche smart: rilevamento dal calo rapido,
 del riscaldamento per un tempo limitato, poi ripresa. La chiusura non si rileva
 direttamente, quindi la si stima.
 
-- **Rilevamento**: per ≥ 3 campioni consecutivi valgono insieme:
-  - la pendenza osservata è più negativa di quella prevista di almeno
+- **Rilevamento**, con due regole: basta una delle due.
+
+  **Rapida** (0.2.2), per una finestra aperta del tutto; circa 2 minuti:
+  - negli ultimi 3 minuti circa le letture non risalgono mai e scendono almeno due volte: una
+    sola lettura sbagliata non basta;
+  - il calo, misurato dal **minimo** dei minuti precedenti (fino a 10), è almeno
+    `window_drop_c` (0,25 °C) più quello che la stanza può perdere da sola nello stesso tempo,
+    `u_k + k·(T − T_ext)`. Partire dal minimo distingue la finestra dal rumore, che va su e
+    giù. Con i default sono circa 5 °C/h oltre il raffreddamento normale;
+  - il calo supera anche `window_slope_c_h` più lo stesso margine, se la si alza.
+
+  **Lenta**, per una finestra socchiusa; per ≥ 3 campioni consecutivi valgono insieme:
+  - la pendenza osservata negli ultimi 8 minuti è più negativa di quella prevista di almeno
     `window_slope_c_h + u_k + k·(T − T_ext)`: una finestra aperta almeno raddoppia le
     perdite (`u_k`, margine per il modello non ancora affidabile, §5.4);
   - la stanza si raffredda davvero più in fretta di quanto farebbe a termosifoni spenti:
@@ -1247,10 +1258,11 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   case verificate, comprese la casa lenta (50 h) e la media (30 h); fascia di 90 minuti e
   override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
   livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
-  sostituito). Dalla 0.2.1 (§20): pause della caldaia a inizio fascia (spenta nei 30 min
+  sostituito). Dalla 0.2.1 (§20): ritardo e falsi allarmi della finestra aperta, anche con sonda rumorosa (0.2.2, §21); pause
+  della caldaia a inizio fascia (spenta nei 30 min
   prima del cambio, riaccesa entro 30 min dopo) e ore di caldaia nei due modi di fine della
   pre-accensione; controllo della sonda della stanza (§11.1). Stanze sotto 10 h solo
-  riportate. 303 verifiche, circa un minuto.
+  riportate. 322 verifiche, circa un minuto.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1351,6 +1363,10 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    criteri, ma l'apprendimento è sospeso per anomalie fino al 15–20 % del tempo e il modo
    continuo non sempre evita le pause (§20). Prima si sposta la sonda; valutare un modello
    migliore solo se serve davvero.
+9. Chiusura della finestra (§9.5): la ripartenza arriva circa 10 minuti dopo la chiusura
+   (minimo 5 minuti di stop e pendenza su 8 minuti). Accorciarla è possibile, perché la risalita
+   è netta, ma riaccendere con la finestra ancora aperta è un errore peggiore: da valutare a
+   parte.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -2233,4 +2249,46 @@ punto aperto 8 (§16).
 
 **Decisioni:** campo supportato da 10 h (§5.7), limite interno di apprendimento invariato,
 controllo della sonda (§11.1).
+
+---
+
+## 21. Finestra aperta rilevata prima (0.2.2)
+
+**Problema.** La pendenza su 8 minuti diluisce un calo improvviso, poi servono 3 conferme: una
+finestra spalancata veniva riconosciuta dopo 4–7 minuti, spesso quando si stava già chiudendo,
+con la caldaia accesa per tutto il ricambio d'aria.
+
+**Soluzione.** Una regola rapida sul calo degli ultimi 3 minuti accanto a quella lenta (§9.5).
+Nessun parametro nuovo: usa `window_drop_c`.
+
+**Alternative provate** (112 giorni simulati per combinazione; 5 stanze, 3 livelli di rumore,
+con e senza acqua sanitaria: circa 3.400 giorni):
+
+| Calo sui 3 minuti | Falsi allarmi simulati | Esito |
+| :--- | :--- | :--- |
+| rispetto a una lettura, soglia più bassa di mezzo passo | circa 190 | scartata |
+| rispetto a una lettura | 3 | scartata: su una sonda rumorosa vera i rilevamenti passavano da 28 a 211 |
+| rispetto al minimo precedente | 0 | 76 sulla stessa sonda |
+| **minimo precedente e nessuna risalita** | **0** | scelta: 55 sulla stessa sonda |
+
+Quasi tutti quelli in più cadono a fine estate, quando le finestre possono essere davvero
+aperte. Nei mesi freddi si ritrovano gli stessi 12 episodi della regola lenta, quasi tutti 1–5
+minuti prima, più altri 4 su circa 24 giorni: non si sa se fossero finestre.
+
+**Ritardo** (test nativi: 9 aperture per riga in tre momenti del giorno, rumore 0,02 °C;
+perdita in più della finestra aperta):
+
+| Stanza | 2,0 1/h | 0,8 1/h |
+| :--- | :--- | :--- |
+| 50 h | 2,0 min | 2,1 min |
+| 18 h | 1,8 min | 2,3 min |
+| 10 h | 1,7 min | 2,6 min |
+
+Con la sola regola lenta: 4–6 min. Con una finestra socchiusa (0,4 1/h) il guadagno è minore
+(circa 3–9 min invece di 6–10); sotto resta la regola lenta, che può non accorgersene.
+
+**Limiti.** Con il modello non ancora affidabile `u_k` alza la soglia: nei primi giorni la regola
+rapida scatta meno. Con letture mancanti negli ultimi 4 minuti e mezzo vale solo quella lenta. La
+sonda scaldata con una mano resta un falso allarme: è un salto impossibile, da scartare nel
+programma (§3). La chiusura non è cambiata (§16, punto 9).
 
