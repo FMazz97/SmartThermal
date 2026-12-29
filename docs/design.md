@@ -1,6 +1,6 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.2.2** (§21: finestra aperta rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
+> Stato: **0.2.3** (§22: fine della finestra aperta; §21, 0.2.2: finestra rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
 > controllo della sonda della stanza; §19, 0.2.0: regolazione
 > rivista dopo la prima prova su un impianto, livelli al posto delle temperature; la 0.1.0 è
 > la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
@@ -38,6 +38,11 @@ misura da laboratorio: la loro precisione conta solo finché migliora l'arrivo. 
 funzionare con la sola sonda della stanza (e, se c'è, quella esterna): le sonde di mandata e
 ritorno sono un aiuto facoltativo, mai un requisito. Criteri e test si giudicano su questo
 (§5.7, §15).
+
+**Nei casi dubbi la caldaia resta spenta.** Quando le misure non bastano a decidere (finestra
+forse ancora aperta, risalita incerta) si sceglie di non scaldare: qualche minuto di ritardo
+costa meno che scaldare a finestra aperta. Fanno eccezione le protezioni (antigelo) e ciò che
+l'utente chiede esplicitamente (accensione forzata, impulso).
 
 Non-obiettivi: pilotare I/O, leggere sensori, gestire NTP, scrivere su EEPROM/NVS.
 Tutto questo resta al programma che usa la libreria.
@@ -959,13 +964,19 @@ direttamente, quindi la si stima.
 
   Nella casa di riferimento la soglia è circa 3,8 °C/h; una finestra vera produce 30–40 °C/h.
 - **Azione**: OFF, stato `WINDOW`. L'antigelo resta comunque prioritario.
-- **Fine** alla prima di queste condizioni:
-  - **recupero**: per 5 minuti consecutivi la pendenza torna ≥ quella prevista meno
-    0,5 °C/h. La stanza smette di crollare, cioè la finestra è stata chiusa. Serve
-    comunque un minimo di 5 minuti di stop;
+- **Fine** alla prima di queste condizioni, le prime due dopo almeno 5 minuti di stop:
+  - **risalita netta** (0.2.3): negli ultimi 3 minuti circa le letture non scendono mai, salgono
+    almeno due volte e in tutto di almeno 0,15 °C, e la stanza ha recuperato almeno un quarto
+    del calo. A caldaia spenta è il segno che l'aria torna alla temperatura dei muri;
+  - **recupero**: per 5 minuti consecutivi la pendenza su 8 minuti torna ≥ quella prevista meno
+    0,5 °C/h, cioè la stanza smette di crollare;
   - **timeout**: default 30 minuti, configurabile. Dopo il timeout si riprende anche se
     la finestra è ancora aperta.
-- **Dopo la fine**: nuovo rilevamento possibile solo dopo 10 minuti. Apprendimento
+- **In prova** (0.2.3): nei 10 minuti dopo una fine per risalita o recupero, se la stanza scende
+  di nuovo di almeno 0,12 °C oltre il suo raffreddamento normale, era solo una pausa (vento
+  calato, calore residuo): la finestra si **riapre subito**. È lo stesso episodio: il timeout
+  continua da dov'era e la fine per risalita netta non vale più, resta quella per recupero.
+- **Dopo la fine**: un episodio nuovo è possibile solo dopo 10 minuti. Apprendimento
   bloccato per 60–120 minuti in base alla gravità (§5.4).
 - Disattivabile da configurazione.
 
@@ -1258,11 +1269,12 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   case verificate, comprese la casa lenta (50 h) e la media (30 h); fascia di 90 minuti e
   override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
   livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
-  sostituito). Dalla 0.2.1 (§20): ritardo e falsi allarmi della finestra aperta, anche con sonda rumorosa (0.2.2, §21); pause
+  sostituito). Dalla 0.2.1 (§20): ritardo e falsi allarmi della finestra aperta, anche con sonda rumorosa (0.2.2, §21), e sua
+  fine, anche con vento a raffiche (0.2.3, §22); pause
   della caldaia a inizio fascia (spenta nei 30 min
   prima del cambio, riaccesa entro 30 min dopo) e ore di caldaia nei due modi di fine della
   pre-accensione; controllo della sonda della stanza (§11.1). Stanze sotto 10 h solo
-  riportate. 322 verifiche, circa un minuto.
+  riportate. 335 verifiche, circa un minuto.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1363,10 +1375,9 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
    criteri, ma l'apprendimento è sospeso per anomalie fino al 15–20 % del tempo e il modo
    continuo non sempre evita le pause (§20). Prima si sposta la sonda; valutare un modello
    migliore solo se serve davvero.
-9. Chiusura della finestra (§9.5): la ripartenza arriva circa 10 minuti dopo la chiusura
-   (minimo 5 minuti di stop e pendenza su 8 minuti). Accorciarla è possibile, perché la risalita
-   è netta, ma riaccendere con la finestra ancora aperta è un errore peggiore: da valutare a
-   parte.
+9. Finestra aperta (§9.5): dopo il timeout di 30 minuti la caldaia riparte anche se la finestra
+   è ancora aperta, per scelta (una finestra falsa non deve lasciare la casa fredda). Da
+   rivalutare se in campo capita spesso.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -2290,5 +2301,37 @@ Con la sola regola lenta: 4–6 min. Con una finestra socchiusa (0,4 1/h) il gua
 **Limiti.** Con il modello non ancora affidabile `u_k` alza la soglia: nei primi giorni la regola
 rapida scatta meno. Con letture mancanti negli ultimi 4 minuti e mezzo vale solo quella lenta. La
 sonda scaldata con una mano resta un falso allarme: è un salto impossibile, da scartare nel
-programma (§3). La chiusura non è cambiata (§16, punto 9).
+programma (§3). Per la fine della finestra vedi §22.
+
+---
+
+## 22. Fine della finestra aperta (0.2.3)
+
+**Problema.** Con l'apertura rilevata prima la pausa si è allungata: la fine usava solo la
+pendenza su 8 minuti, che resta negativa per minuti dopo la chiusura. In campo la ripresa
+arrivava 8–9 minuti dopo il minimo di temperatura.
+
+**Il caso limite.** Una finestra ancora aperta può sembrare chiusa se il vento cala. Prova: finestra
+aperta 25 minuti con raffiche e pause, 5 stanze simulate, 120 aperture, minuti con la caldaia
+accesa a finestra aperta (su 2.095):
+
+| Regola di fine | Caldaia accesa a finestra aperta |
+| :--- | :--- |
+| 0.2.2: solo recupero, poi 10 minuti di blocco | 158 min |
+| in più la risalita di 0,15 °C in 3 minuti | 249 min |
+| come sopra, con il periodo di prova dopo ogni fine | 151 min |
+| **come sopra, e almeno un quarto del calo recuperato** | **103 min** |
+
+La sola regola rapida avrebbe scaldato di più a finestra aperta. Il periodo di prova corregge
+anche un difetto che c'era già: il blocco di 10 minuti impediva di accorgersi di una fine
+sbagliata.
+
+**Effetto dopo una chiusura vera.** Aria che risale in fretta: pausa più corta di 2 minuti in media
+dopo aperture di 8 minuti, fino a 6 nei casi più netti. Stanza che risale piano o per niente:
+invariata, vale la regola di recupero. Con vento costante la pausa non si allunga mai; con raffiche
+fino alla chiusura può durare circa un minuto in più.
+
+**Limiti.** Una pausa del vento più lunga di 3 minuti fa ancora ripartire la caldaia, finché la
+temperatura non torna a scendere. Per il programma una riapertura è un nuovo ingresso in
+`WINDOW`: gli avvisi vanno raggruppati, per esempio ignorando quelli entro 10 minuti.
 

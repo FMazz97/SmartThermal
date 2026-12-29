@@ -248,6 +248,9 @@ struct metrics {
     int   unreached;          // setpoint periods >= 30 min never reached (S - 0.1) with the heating off at the end
     int   cold_off_max;       // longest run of minutes below S - 0.3 with the heating off
     int   win_delay;          // minutes from the opening (sim_opts win_*) to the detection, -1 = missed
+    int   win_open_min;       // minutes of that window still open after the detection ...
+    int   win_open_on;        // ... with the heating on (window taken for closed too early)
+    int   win_tail;           // minutes reported open in the 40 after the closing
     int   ups;                // upward setpoint changes
     int   pauses;             // ... with the heating off within 30 min before and on again within 30 min after
     int   on_min;             // minutes with the heating on
@@ -288,6 +291,8 @@ struct sim_opts {
     float noise_c;               // noise of the room probe before the quantisation (sigma)
     int   win_day, win_min;      // win_k > 0: a window open for 15 min from this day and minute
     float win_k;                 // its extra loss (1/h)
+    int   win_len;               // its length in minutes, 0 = 15
+    bool  win_gust;              // wind in gusts: the loss changes every few minutes, with lulls
     uint8_t preheat_end;         // SMART_THERMAL_PreheatEnd
     int   ovr_day;               // > 0: override at comfort_c + 0.3 for 60 min at 08:30 of that day
     int   away_day;              // > 0: day out from 08:00 at 16 C until away_ret_min ...
@@ -349,6 +354,10 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     int on_len = 0;
     float seg_sp = -100.0f, seg_max = -100.0f;
     int seg_len = 0, cold_off = 0;
+    int win_len = (o != NULL && o->win_len > 0) ? o->win_len : 15;
+    uint32_t gust_rng = 99u + ((o != NULL) ? o->seed + static_cast<uint32_t>(o->win_min) : 0u);
+    int gust_left = 0;
+    float gust = 1.0f;
     int last_off = -1000, up_at = -1000;
     bool gap = false;
     float over_this_period = 0.0f;
@@ -383,8 +392,17 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
         }
 
         hs.window_k = 0.0f;
-        bool win = o != NULL && o->win_k > 0.0f && day == o->win_day && mod >= o->win_min && mod < o->win_min + 15;
-        if (win) hs.window_k = o->win_k;
+        bool win = o != NULL && o->win_k > 0.0f && day == o->win_day && mod >= o->win_min && mod < o->win_min + win_len;
+        if (win) {
+            if (o->win_gust && gust_left-- <= 0) {
+                gust_rng = gust_rng * 1103515245u + 12345u;
+                gust_left = 1 + static_cast<int>((gust_rng >> 16) % 6u);
+                gust_rng = gust_rng * 1103515245u + 12345u;
+                float r = static_cast<float>((gust_rng >> 16) & 0x7FFF) / 32767.0f;
+                gust = (r < 0.35f) ? 0.1f : 0.5f + r;
+            }
+            hs.window_k = o->win_k * gust;
+        }
         if (window_event && day == 9 && mod >= 7 * 60 + 40 && mod < 7 * 60 + 55) hs.window_k = 2.5f;
 
         // plant: 6 sub-steps of 10 s; the probe is read every 30 s (DS18B20 quantisation)
@@ -435,6 +453,14 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             printf("  restart day %d %02d:%02d (T %.2f, radiators h %.2f)\n", day, mod / 60, mod % 60, hs.t, hs.h);
         }
         out = room.update(in);
+        if (win && m->win_delay >= 0) {
+            m->win_open_min++;
+            if (out) m->win_open_on++;
+        }
+        if (o != NULL && o->win_k > 0.0f && day == o->win_day && mod >= o->win_min + win_len &&
+            mod < o->win_min + win_len + 40 && room.is_window_open()) {
+            m->win_tail++;
+        }
         if (win && m->win_delay < 0 && room.is_window_open()) m->win_delay = mod - o->win_min + 1;
         since_real_win = (hs.window_k > 0.0f) ? 0 : since_real_win + 1;
         if (room.is_anomaly()) anomaly_min++;
@@ -1564,6 +1590,92 @@ static void test_window_delay() {
     }
 }
 
+/* End of the open window (design §9.5, §22): earlier on a clear rebound, but in doubt off */
+static int window_run(const float* t, int n, char* trace) {
+    smart_thermal_room room;
+    room.parse_line("L Comfort 20", NULL);
+    room.parse_line("D All 06:00=Comfort", NULL);
+    room.parse_line("M Th=30.0 P=2.0 tau=25.0 L=3.0 Ld=1.0 Tev=nan hc=0.330", NULL);
+    room.parse_line("W k=80 P=60 tau=80 L=80 Tev=0 hc=0", NULL);
+    clk c = {300000u, 1440 + 12 * 60};
+    for (int i = 0; i < 30; i++) clk_step(room, &c, 20.0f);
+    int first_end = -1;
+    bool was = false;
+    for (int i = 0; i < n; i++) {
+        clk_step(room, &c, t[i]);
+        bool w = room.is_window_open();
+        if (was && !w && first_end < 0) first_end = i;
+        was = w;
+        trace[i] = w ? 'W' : '.';
+    }
+    trace[n] = '\0';
+    return first_end;
+}
+
+static void test_window_end() {
+    printf("[open window: end, lulls and trial period]\n");
+    char tr[64];
+    // made-up sequences: drop of 1 C in 4 min from 20 C, then ...
+    const float rebound[] = {19.75f, 19.5f, 19.25f, 19.0f, 19.0f, 19.0f, 19.125f, 19.25f, 19.375f, 19.4375f, 19.5f, 19.5f, 19.5625f, 19.5625f};
+    const float small[] = {19.75f, 19.5f, 19.25f, 19.0f, 18.9375f, 18.9375f, 18.9375f, 19.0f, 19.0625f, 19.0625f, 19.0625f, 19.0f, 18.9375f};
+    const float lull[] = {19.75f, 19.5f, 19.25f, 19.0f, 19.0f, 19.0f, 19.125f, 19.25f, 19.375f, 19.375f, 19.25f, 19.125f, 19.0f, 18.9375f, 18.875f, 18.8125f};
+    int e = window_run(rebound, 14, tr);
+    printf("  rebound %s\n", tr);
+    CHECK(e >= 5 && e <= 9 && strchr(tr + e, 'W') == NULL, "window closed: end at minute %d (%s)", e, tr);
+    e = window_run(small, 13, tr);
+    printf("  small   %s\n", tr);
+    CHECK(e < 0, "a small rise is not a closed window (%s)", tr);
+    e = window_run(lull, 16, tr);
+    printf("  lull    %s\n", tr);
+    CHECK(e > 0 && tr[12] == 'W' && tr[15] == 'W', "a lull: the window is reopened (%s)", tr);
+
+    struct { const char* name; float share, exch; } const h[] = {
+        {"room 18 h", 1.0f, 0.0f}, {"light 25 %, 20 min", 0.25f, 20.0f}, {"light 10 %, 10 min", 0.1f, 10.0f}};
+    const int at[] = {7 * 60 + 40, 13 * 60, 18 * 60 + 30};
+    int on = 0, open = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        for (int gust = 0; gust < 2; gust++) {
+            int n = 0, tail = 0, r_on = 0, r_open = 0;
+            for (unsigned j = 0; j < 12; j++) {
+                sim_opts o = base_opts();
+                if (h[i].share < 1.0f) {
+                    o.two_node = true;
+                    o.k_am = 60.0f / h[i].exch;
+                    o.k_ma = o.k_am * h[i].share / (1.0f - h[i].share);
+                    o.k = 0.3f / 18.0f / h[i].share;
+                    o.k_me = 0.7f / 18.0f / (1.0f - h[i].share);
+                    o.p = 3.2f / h[i].share;
+                }
+                o.noise_c = 0.015f;
+                o.seed = SEED_LIST[j / 3];
+                o.win_day = 16;
+                o.win_min = at[j % 3];
+                o.win_k = 1.5f;
+                o.win_len = 25;
+                o.win_gust = (gust != 0);
+                metrics m;
+                smart_thermal_room room;
+                run_house(NULL, 17, true, 6.0f, false, 14, &m, &room, -1, -1, &o);
+                if (m.win_delay < 0) continue;
+                n++;
+                tail += m.win_tail;
+                r_on += m.win_open_on;
+                r_open += m.win_open_min;
+            }
+            printf("  %-18s %s: seen %d/12, heating on %d of %d min open, end %.1f min after the closing\n", h[i].name,
+                   gust ? "gusts " : "steady", n, r_on, r_open, static_cast<float>(tail) / static_cast<float>(n));
+            if (gust) {
+                on += r_on;
+                open += r_open;
+            } else {
+                CHECK(r_on == 0, "%s: heating on with the window open, %d min", h[i].name, r_on);
+            }
+            CHECK(tail <= 10 * n, "%s: still off %d min after %d closings", h[i].name, tail, n);
+        }
+    }
+    CHECK(20 * on <= 3 * open, "gusts: heating on %d of %d min with the window open", on, open);
+}
+
 int main() {
     test_schedule();
     test_overrides();
@@ -1583,6 +1695,7 @@ int main() {
     test_preheat_end();
     test_sensor_check();
     test_window_delay();
+    test_window_end();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

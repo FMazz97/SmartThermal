@@ -256,6 +256,7 @@ class smart_thermal_room {
     void ring_push(uint32_t mono, float t);
     bool ring_slope(float* slope_c_h, float* t_max) const;
     bool ring_drop(float* drop, float* minutes) const;
+    bool ring_rise(float* rise) const;
     void detect(float dt_s, float t);
     bool learning_allowed() const;
     void learn(float dt_s, float t);
@@ -376,6 +377,11 @@ class smart_thermal_room {
     /* window and anomaly detection */
     bool     _win_on;
     uint32_t _win_s, _win_cond_s, _win_rec_s, _win_block_s;
+    /* end of a window (design §9.5): recovery, then a trial period in which a new fall reopens it */
+    float    _win_ref, _win_min;   /* temperature before the window, lowest one since */
+    float    _win_top;             /* trial: highest temperature, less the normal cooling */
+    uint32_t _win_trial_s;         /* trial time left */
+    bool     _win_again;           /* reopened during the trial: no quick end any more */
     bool     _anom_on;
     uint32_t _anom_cond_s, _anom_quiet_s, _hold_s;
     float    _anom_int;

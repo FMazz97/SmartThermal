@@ -44,7 +44,8 @@ No hardware access, no HAL: sensors, clock, relay and storage stay in your sketc
   flow/return probes; with probes the learned model is more accurate in faster rooms
   (details in the design document).
 - Open-window detection (heating off, automatic resume): about 2 minutes for a window wide
-  open, longer for one ajar. The room must lose heat at least
+  open, longer for one ajar. Heating resumes after at least 5 minutes, on a clear rebound of
+  the temperature; for the next 10 minutes a new fall stops it again at once. The room must lose heat at least
   twice as fast as usual, so a late boiler start is not taken for a window. Anomaly
   detection with a learning hold of 60-120 min depending on severity.
 - Overrides (API only): until the next switch point, for N minutes, manual, day out with

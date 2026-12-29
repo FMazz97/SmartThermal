@@ -117,6 +117,9 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
 
     _win_on = false;
     _win_s = _win_cond_s = _win_rec_s = _win_block_s = 0;
+    _win_ref = _win_min = _win_top = 0.0f;
+    _win_trial_s = 0;
+    _win_again = false;
     _anom_on = false;
     _anom_cond_s = _anom_quiet_s = _hold_s = 0;
     _anom_int = 0.0f;

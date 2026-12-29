@@ -140,6 +140,33 @@ bool smart_thermal_room::ring_drop(float* drop, float* minutes) const {
     return falls >= 2U && before >= 3U;
 }
 
+/* Steady rise over the last ~3 minutes: no fall, at least two rising steps. */
+bool smart_thermal_room::ring_rise(float* rise) const {
+    if (_ring_n < 4U) return false;
+    uint8_t newest = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U) % RING);
+    float next = _ring_t[newest];
+    uint8_t rises = 0;
+    for (uint8_t i = 1; i < _ring_n; i++) {
+        uint8_t idx = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U - i) % RING);
+        uint32_t age = _ring_m[newest] - _ring_m[idx];
+        float y = _ring_t[idx];
+        if (age > static_cast<uint32_t>(270) || y > next + 0.01f) return false;
+        if (y < next - 0.01f) rises++;
+        next = y;
+        if (age >= static_cast<uint32_t>(150)) {
+            *rise = _ring_t[newest] - y;
+            return rises >= 2U;
+        }
+    }
+    return false;
+}
+
+/* End of an open window (design §9.5). When in doubt the heating stays off. */
+static const float ST_WIN_RISE_C = 0.15f;        /* quick end: rise in ~3 minutes ... */
+static const float ST_WIN_RECOVERY = 0.25f;      /* ... and part of the whole drop recovered */
+static const uint32_t ST_WIN_TRIAL_S = static_cast<uint32_t>(600);
+static const float ST_WIN_REOPEN_C = 0.12f;      /* fall during the trial, two steps of a DS18B20 */
+
 void smart_thermal_room::detect(float dt_s, float t) {
     uint32_t dt = static_cast<uint32_t>(dt_s);
     float slope = 0.0f;
@@ -163,6 +190,24 @@ void smart_thermal_room::detect(float dt_s, float t) {
 
     // open window: much faster drop than the model, with a real absolute drop
     if (_cfg.window_enable != 0U) {
+        // trial after the end of a window: it was only a lull if the room falls again, beyond
+        // its normal cooling; the same episode goes on (its timeout too)
+        if (!_win_on && _win_trial_s > 0U) {
+            _win_trial_s = (_win_trial_s > dt) ? _win_trial_s - dt : 0U;
+            _win_top = st_maxf(t, _win_top - _k * dte * dt_s / 3600.0f);
+            if (!_blk_hold && _win_top - t >= ST_WIN_REOPEN_C) {
+                _win_on = true;
+                _win_again = true;
+                _win_trial_s = 0;
+                _win_rec_s = 0;
+                if (!_anom_on) {
+                    _anom_on = true;
+                    _anom_int = 0.0f;
+                    _anom_quiet_s = 0;
+                    abort_learning();
+                }
+            }
+        }
         if (!_win_on) {
             // an open window at least doubles the losses: the drop beyond the model must also
             // exceed the expected loss rate (fast rooms cool quickly by themselves)
@@ -185,6 +230,10 @@ void smart_thermal_room::detect(float dt_s, float t) {
             }
             if (fast || _win_cond_s >= static_cast<uint32_t>(180)) {
                 _win_on = true;
+                _win_ref = tmax;
+                _win_min = t;
+                _win_trial_s = 0;
+                _win_again = false;
                 _win_s = 0;
                 _win_rec_s = 0;
                 if (!_anom_on) {
@@ -203,8 +252,17 @@ void smart_thermal_room::detect(float dt_s, float t) {
             }
             bool closed = (_win_s >= static_cast<uint32_t>(300) && _win_rec_s >= static_cast<uint32_t>(300));
             bool timeout = _win_s >= static_cast<uint32_t>(_cfg.window_timeout_min) * static_cast<uint32_t>(60);
+            // quick end: a clear rebound with the heating off, a good part of the drop recovered
+            if (t < _win_min) _win_min = t;
+            float rise = 0.0f;
+            if (!closed && !_win_again && _win_s >= static_cast<uint32_t>(300) && ring_rise(&rise) &&
+                rise >= ST_WIN_RISE_C && t - _win_min >= ST_WIN_RECOVERY * (_win_ref - _win_min)) {
+                closed = true;
+            }
             if (closed || timeout) {
                 _win_on = false;
+                _win_trial_s = timeout ? 0U : ST_WIN_TRIAL_S;
+                _win_top = t;
                 _win_block_s = static_cast<uint32_t>(600);
                 _win_cond_s = 0;
             }
