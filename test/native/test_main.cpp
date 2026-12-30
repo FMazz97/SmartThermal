@@ -1676,6 +1676,96 @@ static void test_window_end() {
     CHECK(20 * on <= 3 * open, "gusts: heating on %d of %d min with the window open", on, open);
 }
 
+/* Radiator pulse with the return regime still unknown (design §9.6, §23): starts from pipes
+ * that are not cold, a late boiler, hot water priority. Simple made-up circuit: flow toward
+ * 60 C while the boiler heats, return following it in about 7 min, radiators in 25 min. */
+struct pipes {
+    float boiler, flow, ret, charge;
+    int on_min;
+};
+
+static void pipes_step(pipes* p, bool on, int delay_min, bool hot_water) {
+    if (on) {
+        p->on_min++;
+    } else {
+        p->on_min = 0;
+    }
+    for (int s = 0; s < 6; s++) {
+        if (on) {
+            float target = (p->on_min > delay_min && !hot_water) ? 60.0f : p->ret;
+            p->boiler += (target - p->boiler) * 0.12f;
+            p->flow += (p->boiler - p->flow) * 0.12f;
+            p->ret += (19.0f + 0.78f * (p->flow - 19.0f) - p->ret) / 42.0f;
+            float u = smart_thermal_clampf((0.5f * (p->flow + p->ret) - 19.0f) / 36.0f, 0.0f, 1.0f);
+            p->charge += (u - p->charge) / 150.0f;
+        } else {
+            p->charge -= p->charge / 150.0f;
+            p->flow += (22.0f - p->flow) * 0.004f;
+            p->ret += (22.0f - p->ret) * 0.004f;
+        }
+    }
+}
+
+static void test_pulse_starts() {
+    printf("[radiator pulse, return regime unknown: different starts]\n");
+    struct start_case {
+        const char* name;
+        int before_on, before_off;  // heating before the request, then pause (minutes)
+        int running;                // the heating is already on since these minutes
+        int delay;                  // boiler delay
+        int dhw_from, dhw_to;       // hot water priority, minutes of the pulse
+        float flow, ret;            // pipes at the request, 0 = as simulated
+        int lo, hi;                 // accepted duration
+    };
+    const start_case cs[] = {
+        {"lukewarm pipes", 3, 5, 0, 3, 0, 0, 43.9f, 27.6f, 10, 22},
+        {"lukewarm, boiler late", 3, 5, 0, 8, 0, 0, 40.0f, 24.0f, 14, 28},
+        {"cold", 0, 0, 0, 3, 0, 0, 0.0f, 0.0f, 11, 23},
+        {"cold, boiler 12 min late", 0, 0, 0, 12, 0, 0, 0.0f, 0.0f, 20, 29},
+        {"3 min into an ON", 0, 0, 3, 3, 0, 0, 0.0f, 0.0f, 8, 23},
+        {"12 min into an ON", 0, 0, 12, 3, 0, 0, 0.0f, 0.0f, 1, 14},
+        {"circuit still hot", 40, 4, 0, 2, 0, 0, 0.0f, 0.0f, 0, 4},
+        {"hot water at 9-17 min", 0, 0, 0, 3, 9, 17, 0.0f, 0.0f, 18, 29}};
+    for (unsigned i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+        const start_case& x = cs[i];
+        smart_thermal_room room;
+        room.parse_line("L Low 10", NULL);
+        room.parse_line("D All 00:00=Low", NULL);
+        room.parse_line("M Th=60 P=1.3 tau=25 L=4 Ld=1 Tev=nan hc=0.330", NULL);
+        room.parse_line("W k=80 P=60 tau=80 L=80 Tev=0 hc=0", NULL);
+        pipes p = {20.0f, 20.0f, 20.0f, 0.0f, 0};
+        const int request = 60 + x.before_on + x.before_off + x.running;
+        uint8_t out = 0;
+        int end = -1;
+        for (int m = 0; m < request + 40 && end < 0; m++) {
+            bool on = (m >= request) ? out != 0U
+                                     : (m >= 60 && m < 60 + x.before_on) || m >= request - x.running;
+            if (m == request) {
+                if (x.flow > 0.0f) {
+                    p.flow = x.flow;
+                    p.ret = x.ret;
+                    p.boiler = x.ret - 1.0f;
+                }
+                room.heat_radiators();
+            }
+            pipes_step(&p, on, x.delay, m - request >= x.dhw_from && m - request < x.dhw_to);
+            SMART_THERMAL_Time tm = smart_thermal_make_time(900000u + static_cast<uint32_t>(m) * 60u, 2,
+                                                            (10 + m / 60) % 24, m % 60);
+            SMART_THERMAL_Inputs in = smart_thermal_make_inputs(tm, 19.0f, 5.0f);
+            in.heat_actual = on ? 1 : 0;
+            in.t_flow = p.flow;
+            in.t_return = p.ret;
+            out = room.update(in);
+            if (m > request && !room.is_heating_radiators()) end = m - request;
+        }
+        printf("  %-26s %2d min, flow %.0f return %.0f, radiators %.2f, h_cut %.3f\n", x.name, end, p.flow, p.ret,
+               p.charge, room.get_radiator_warm_charge());
+        CHECK(end >= x.lo && end <= x.hi, "%s: pulse %d min (%d..%d)", x.name, end, x.lo, x.hi);
+        CHECK(p.charge >= 0.25f, "%s: radiators still cold, %.2f", x.name, p.charge);
+        CHECK(room.get_radiator_warm_charge() >= 0.25f, "%s: h_cut %.3f", x.name, room.get_radiator_warm_charge());
+    }
+}
+
 int main() {
     test_schedule();
     test_overrides();
@@ -1683,6 +1773,7 @@ int main() {
     test_levels();
     test_nopre();
     test_pulse();
+    test_pulse_starts();
     test_house();
     test_v02_scenarios();
     test_sweeps();

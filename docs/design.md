@@ -1,6 +1,7 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.2.3** (§22: fine della finestra aperta; §21, 0.2.2: finestra rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
+> Stato: **0.2.4** (§23: fine dell'impulso "scalda termosifoni"; §22, 0.2.3: fine della
+> finestra aperta; §21, 0.2.2: finestra rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
 > controllo della sonda della stanza; §19, 0.2.0: regolazione
 > rivista dopo la prima prova su un impianto, livelli al posto delle temperature; la 0.1.0 è
 > la prima versione pubblicata). Le sigle **v0.1** e **v0.2** nel
@@ -999,15 +1000,22 @@ float    get_radiator_warm_charge() const;  // h_cut appreso
   l'impulso finisce subito. Il ritorno caldo indica che l'acqua calda ha attraversato tutti
   i termosifoni.
 - **Con le sonde, ritorno a regime ancora ignoto**: stop quando
-  `mandata − ritorno < pulse_dt_c` (default 15 °C), ma solo dopo che la differenza è
-  stata sopra la soglia almeno una volta: prima che la caldaia parta mandata e ritorno
-  sono entrambi freddi.
+  `mandata − ritorno < pulse_dt_c` (default 15 °C), dopo che la differenza è stata sopra la
+  soglia almeno una volta **dall'inizio dell'accensione**. Entrambe le cose contano solo mentre
+  la caldaia scalda davvero (0.2.4, casistica in §23):
+  - la mandata è risalita di almeno 5 °C dal suo minimo da quando il riscaldamento è acceso;
+  - ed è ancora entro 5 °C dal massimo raggiunto dopo quel minimo: se scende, la caldaia sta
+    servendo l'acqua sanitaria.
+
+  Se la differenza non è mai stata alta e il ritorno è già ad almeno 40 °C (circuito ancora caldo
+  dall'accensione precedente) decide la carica stimata, come senza sonde.
 - **Senza sonde**: stop quando la carica stimata `h` raggiunge `h_cut`. Il default
   `init_pulse_hcut = 0,33` dà circa 15 minuti con i parametri iniziali (`L` = 5 min,
   `τ_rad` = 25 min). Con l'apprendimento di `L` e `τ_rad` la durata si corregge da sola.
 - **Taratura**: a ogni accensione da termosifoni freddi (`h < 0,2`), se le sonde ci sono,
   la carica stimata nell'istante in cui il ritorno arriva al 90 % della salita (o, senza
-  `Tr_reg`, in cui `mandata − ritorno` scende sotto soglia) aggiorna `h_cut`. Le sonde tarano così il modello: anche senza sonde, dopo, la durata resta quella
+  `Tr_reg`, in cui `mandata − ritorno` scende sotto soglia, con le stesse condizioni
+  dell'impulso) aggiorna `h_cut`. Le sonde tarano così il modello: anche senza sonde, dopo, la durata resta quella
   misurata. `h_cut` fa parte dell'export del modello.
 - **Timeout di sicurezza**: `pulse_timeout_min` (default 30 min).
 - Nessun tetto di temperatura della stanza; continua con finestra aperta e con sensore
@@ -1270,11 +1278,11 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
   livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
   sostituito). Dalla 0.2.1 (§20): ritardo e falsi allarmi della finestra aperta, anche con sonda rumorosa (0.2.2, §21), e sua
-  fine, anche con vento a raffiche (0.2.3, §22); pause
+  fine, anche con vento a raffiche (0.2.3, §22); impulso con otto avvii diversi (0.2.4, §23); pause
   della caldaia a inizio fascia (spenta nei 30 min
   prima del cambio, riaccesa entro 30 min dopo) e ore di caldaia nei due modi di fine della
   pre-accensione; controllo della sonda della stanza (§11.1). Stanze sotto 10 h solo
-  riportate. 335 verifiche, circa un minuto.
+  riportate. 359 verifiche, circa un minuto.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -2334,4 +2342,47 @@ fino alla chiusura può durare circa un minuto in più.
 **Limiti.** Una pausa del vento più lunga di 3 minuti fa ancora ripartire la caldaia, finché la
 temperatura non torna a scendere. Per il programma una riapertura è un nuovo ingresso in
 `WINDOW`: gli avvisi vanno raggruppati, per esempio ignorando quelli entro 10 minuti.
+
+---
+
+## 23. Fine dell'impulso con il ritorno a regime ignoto (0.2.4)
+
+**Problema.** Finché `Tr_reg` non è appreso, l'impulso finiva quando `mandata − ritorno` scendeva
+sotto 15 °C dopo essere stata sopra. La regola presumeva tubi freddi all'avvio. Con acqua tiepida
+rimasta nella mandata la differenza era già alta e il solo mescolamento la annullava: impulso
+finito in 1–2 minuti a termosifoni freddi. La stessa condizione tarava `h_cut`, che si dimezzava.
+
+**Casistica.** Otto avvii simulati (`test_pulse_starts()`), circuito semplice con mandata a 60 °C,
+termosifoni con `τ` = 25 min, `Tr_reg` ignoto. Durata in minuti; `h_cut` di partenza 0,33;
+in grassetto i risultati sbagliati:
+
+| Avvio | 0.2.3 | Risalita di 10 °C | Minimo 5 min | Minimo 10 min | **0.2.4** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| tubi tiepidi dall'accensione precedente | **1** | 16 | **5** | 16 | 16 |
+| come sopra, caldaia che parte dopo 8 min | **1** | 22 | **5** | 22 | 22 |
+| a freddo | 17 | 17 | 17 | 17 | 17 |
+| a freddo, caldaia che parte dopo 12 min | 26 | 26 | 26 | 26 | 26 |
+| chiesto dopo 3 min di accensione | 17 | 17 | 17 | 17 | 17 |
+| chiesto dopo 12 min di accensione | **1** | **30** | 5 | 10 | 9 |
+| circuito ancora caldo (40 min accesa, 4 di pausa) | **30** | **30** | **30** | **30** | 1 |
+| acqua sanitaria dal minuto 9 al 17 | **10** | **10** | **10** | **10** | 27 |
+
+Nell'ultimo caso le versioni sbagliate finivano con i termosifoni quasi freddi e portavano `h_cut`
+a 0,18. Nel circuito caldo 30 minuti sono il limite di sicurezza.
+
+**Scelte.**
+
+- *Risalita della mandata dal minimo*, la prima correzione considerata: da sola fa scaldare fino al
+  timeout se l'impulso è chiesto ad accensione avviata, e non vede l'acqua sanitaria.
+- *Durata minima*: scartata. 5 minuti non bastano se la caldaia è lenta; 10 bastano solo perché
+  intanto la mandata risale. Non corregge la taratura e scalda per niente un circuito già caldo.
+  Il tempo dice quanto si è aspettato, la mandata dice se è arrivata acqua calda.
+- *Quella adottata* (§9.6) usa solo le temperature e segue la regola del §0: nel dubbio non si
+  scalda fino al timeout.
+
+**Limiti.** Se la caldaia non parte affatto l'impulso dura fino a `pulse_timeout_min`. Con una
+partenza molto in ritardo la durata è giusta ma `h_cut` si tara alto (0,49): la carica stimata
+cresce già dal ritardo appreso, prima del calore vero. Con `Tr_reg` appreso vale la regola del 90 %
+della salita, che non ha il difetto dei tubi tiepidi. Un `h_cut` tarato male si azzera importando
+`M hc=0.330` e `W hc=0` (§12.1).
 

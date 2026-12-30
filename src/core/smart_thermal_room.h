@@ -340,12 +340,13 @@ class smart_thermal_room {
 
     /* radiator pulse and flow/return calibration */
     bool     _pulse_on;
-    bool     _pulse_armed;
     bool     _pulse_new;    /* first step after the request: its dt elapsed before it */
     uint32_t _pulse_s;
     float    _pulse_est_s;
+    /* flow since the heating went on, for the end without a return regime (design §9.6) */
+    float    _fr_min, _fr_max;  /* lowest flow, highest one after it */
+    bool     _fr_armed;     /* the boiler heated the flow well above the return */
     bool     _fr_on;
-    bool     _fr_armed;
     float    _fr_ret0;      /* return at the start of the calibration */
     float    _pulse_ret0;   /* return at the start of the pulse */
     /* probes (design §18) */

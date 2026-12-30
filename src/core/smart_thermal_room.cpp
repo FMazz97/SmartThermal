@@ -18,6 +18,9 @@ static const uint16_t ST_COAST_HORIZON = 240U;   /* look-ahead for the end-of-pe
  * (design §6.2, delta), and the room drop below which the peak veto no longer holds */
 static const float ST_PEAK_GAP_C = 0.05f;
 static const float ST_PEAK_SAFETY_C = 0.2f;
+/* radiator pulse: flow rise that shows the boiler heating, return of a circuit still hot */
+static const float ST_FLOW_STEP_C = 5.0f;
+static const float ST_RETURN_HOT_C = 40.0f;
 /* a preheat starts only if heating now raises the room at the change time at least this much */
 static const float ST_PRE_GAIN_C = 0.05f;
 static const uint16_t ST_SAFETY_HORIZON = 1440U; /* preheat safety cap, 24 h */
@@ -66,6 +69,7 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
     _lm_on = false;
     _lm_flow0 = NAN;
     _fr_ret0 = _pulse_ret0 = NAN;
+    _fr_min = _fr_max = NAN;
     _blk_hold = false;
     _blk_after_s = 0;
 
@@ -93,7 +97,6 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
     _force_rem_s = 0;
     _fault_s = 0;
     _pulse_on = false;
-    _pulse_armed = false;
     _pulse_new = false;
     _pulse_s = 0;
     _pulse_est_s = 0.0f;
@@ -270,6 +273,7 @@ uint8_t smart_thermal_room::update(const SMART_THERMAL_Inputs& in) {
         // flow/return calibration of "radiators warm": every start from cold radiators
         _fr_on = (cmd != 0U) && _kf_ok && _xh < 0.2f && _cfg.learning_enable != 0U;
         _fr_armed = false;
+        _fr_min = _fr_max = NAN;
         _fr_ret0 = _t_ret;
         _cmd = cmd;
         _cmd_on_s = 0;
@@ -1120,7 +1124,6 @@ float smart_thermal_room::pulse_estimate_s() const {
 
 void smart_thermal_room::heat_radiators() {
     _pulse_on = true;
-    _pulse_armed = false;
     _pulse_new = true;
     _pulse_s = 0;
     _pulse_est_s = pulse_estimate_s();
@@ -1148,9 +1151,24 @@ void smart_thermal_room::flow_return_step(uint32_t dt_s) {
     float diff = sensors ? _t_flow_live - _t_ret : 0.0f;
     uint32_t timeout_s = static_cast<uint32_t>(_cfg.pulse_timeout_min) * static_cast<uint32_t>(60);
 
-    // Calibration: the radiators are warm when flow - return drops below pulse_dt_c,
-    // after having been above it (both pipes are cold before the boiler starts).
-    // The model charge at that moment is the learned "warm" charge h_cut.
+    // Until the return regime is learned, the radiators are warm when flow - return drops
+    // below pulse_dt_c after having been above it with the boiler really heating:
+    //  - the flow has risen from its lowest value since the heating went on (warm water left
+    //    in the pipes by the last cycle also makes a difference, which mixing then cancels);
+    //  - and it is still near its highest value (falling flow = hot water priority).
+    bool warm = false;
+    if (sensors && _cmd != 0U) {
+        if (!smart_thermal_is_valid(_fr_min) || _t_flow_live < _fr_min) {
+            _fr_min = _t_flow_live;
+            _fr_max = _t_flow_live;
+        }
+        if (_t_flow_live > _fr_max) _fr_max = _t_flow_live;
+        bool heating = _t_flow_live >= _fr_min + ST_FLOW_STEP_C && _t_flow_live >= _fr_max - ST_FLOW_STEP_C;
+        if (heating && diff >= _cfg.pulse_dt_c) _fr_armed = true;
+        warm = _fr_armed && heating && diff < _cfg.pulse_dt_c;
+    }
+
+    // Calibration: the model charge when the radiators are warm is the learned h_cut.
     bool reg_ret = sensors && smart_thermal_is_valid(_tr_reg);
     if (_fr_on) {
         if (_cmd == 0U || !sensors || _cmd_on_s > timeout_s) {
@@ -1164,9 +1182,7 @@ void smart_thermal_room::flow_return_step(uint32_t dt_s) {
                 if (_kf_ok && !_anom_on) apply_param(&_hcut, &_w_hcut, _xh, 1.0f, 20.0f, 0.05f, 0.95f, 0.1f);
                 _fr_on = false;
             }
-        } else if (diff >= _cfg.pulse_dt_c) {
-            _fr_armed = true;
-        } else if (_fr_armed) {
+        } else if (!reg_ret && warm) {
             if (_kf_ok && !_anom_on) {
                 apply_param(&_hcut, &_w_hcut, _xh, 1.0f, 20.0f, 0.05f, 0.95f, 0.1f);
             }
@@ -1189,11 +1205,10 @@ void smart_thermal_room::flow_return_step(uint32_t dt_s) {
                 float span = _tr_reg - _pulse_ret0;
                 done = span < 3.0f || (_t_ret - _pulse_ret0) >= 0.9f * span;
             } else if (sensors) {
-                if (diff >= _cfg.pulse_dt_c) {
-                    _pulse_armed = true;
-                } else if (_pulse_armed) {
-                    done = true;
-                }
+                // a circuit still hot from the last cycle may never show the difference: with
+                // a hot return the model charge decides, not the timeout
+                bool still_hot = !_fr_armed && diff < _cfg.pulse_dt_c && _t_ret >= ST_RETURN_HOT_C;
+                done = warm || (still_hot && _kf_ok && _xh >= _hcut);
             } else if (_kf_ok && _mode != SMART_THERMAL_MODE_FAULT) {
                 done = _xh >= _hcut;
             } else {
