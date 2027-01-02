@@ -18,6 +18,13 @@ static const uint16_t ST_COAST_HORIZON = 240U;   /* look-ahead for the end-of-pe
  * (design §6.2, delta), and the room drop below which the peak veto no longer holds */
 static const float ST_PEAK_GAP_C = 0.05f;
 static const float ST_PEAK_SAFETY_C = 0.2f;
+/* steady state of the water (design §5.1, §24): smallest flow - return of a heated circuit, how
+ * far from the known flow it is a different boiler setting, steady time to accept it */
+static const float ST_RG_DIFF_C = 3.0f;
+static const float ST_RG_NEAR_C = 5.0f;
+static const float ST_RG_SAME_C = 3.0f;
+static const float ST_RG_FIRST_S = 180.0f;
+static const float ST_RG_NEW_S = 900.0f;
 /* radiator pulse: flow rise that shows the boiler heating, return of a circuit still hot */
 static const float ST_FLOW_STEP_C = 5.0f;
 static const float ST_RETURN_HOT_C = 40.0f;
@@ -48,6 +55,7 @@ void smart_thermal_room::begin(const SMART_THERMAL_Config* cfg) {
     _xh = 0.0f;
     _xq = 0.0f;
     _q_slow = 0.0f;
+    _q_avg = 0.0f;
     _c00 = _c01 = _c02 = _c11 = _c12 = _c22 = 0.0f;
 
     _have_mono = false;
@@ -185,6 +193,9 @@ void smart_thermal_room::reset_learning() {
     _w_hcut = 0.0f;
     _tf_reg = (_cfg.t_flow_c >= 30.0f) ? _cfg.t_flow_c : static_cast<float>(NAN);
     _tr_reg = NAN;
+    _rg_flow = NAN;
+    _rg_seen = false;
+    _rg_s = 0.0f;
     _prof_acc = 0.0f;
     _prof_n = 0;
     _prof_hour = 0xFFU;
@@ -667,6 +678,12 @@ uint8_t smart_thermal_room::decide(float t) {
         } else {
             pre = check_preheat(t, s_now, &tgt, &at);
         }
+        if (pre && !_pre_latched && _win_trial_s > 0U) {
+            // a window has just been closed and the room is still going back up by itself: what
+            // is missing is not known yet (design §9.5)
+            float change = 0.0f;
+            if (ring_change(&change) && change > 0.01f) pre = false;
+        }
         if (pre && !_pre_latched) {
             _pre_latched = true;
             _pre_target = tgt;
@@ -708,7 +725,13 @@ uint8_t smart_thermal_room::decide(float t) {
     bool coast = false;
     if (reg && !basic && timeline) {
         uint16_t c = 0;
-        if (next_change(0, ST_COAST_HORIZON, &c)) {
+        // the heat left in the radiators helps for about 3 tau: stopping earlier saves nothing,
+        // it only keeps the room below the setpoint and follows the noise of a long prediction
+        float guard = (_cfg.short_guard_min > 0U) ? static_cast<float>(_cfg.short_guard_min) : delay_pred_min() + _tau;
+        float ahead = _l_mean + 3.0f * _tau;
+        if (ahead < guard) ahead = guard;
+        if (ahead > static_cast<float>(ST_COAST_HORIZON)) ahead = static_cast<float>(ST_COAST_HORIZON);
+        if (next_change(0, static_cast<uint16_t>(ahead), &c)) {
             float s_next = setpoint_at(c);
             if (s_next < s_now - 0.05f) {
                 if (_cfg.end_coast_enable != 0U && _sp_reached) {
@@ -721,8 +744,6 @@ uint8_t smart_thermal_room::decide(float t) {
                     }
                 }
                 if (reg && _out == 0U) {
-                    float guard = (_cfg.short_guard_min > 0U) ? static_cast<float>(_cfg.short_guard_min)
-                                                              : delay_pred_min() + _tau;
                     if (static_cast<float>(c) <= guard && t >= s_now - _cfg.short_tol_c &&
                         t >= s_next - _cfg.hyst_low_c) {
                         reg = false;
@@ -1331,6 +1352,53 @@ float smart_thermal_room::water_ref_c() const {
     return _cfg.t_flow_c;
 }
 
+/* Flow and return at steady state (design §5.1, §24). Only readings of a circuit that really
+ * receives heat count: with hot water priority flow and return nearly touch, however steady they
+ * are. The level of the flow alone does not tell: the boiler may just be set lower. */
+void smart_thermal_room::water_regime_step(float dt_s) {
+    bool known = water_regime_known();
+    float need = known ? 0.5f * (_tf_reg - _tr_reg) : ST_RG_DIFF_C;
+    if (need < ST_RG_DIFF_C) need = ST_RG_DIFF_C;
+    if (_cmd == 0U || _cmd_on_s < static_cast<uint32_t>(1200) || _blk_hold || _t_flow_live - _t_ret < need ||
+        fabsf(_t_flow_live - _flow_ema) >= 0.25f) {
+        return;
+    }
+    if (smart_thermal_is_valid(_tf_reg) && fabsf(_t_flow_live - _tf_reg) <= ST_RG_NEAR_C) {
+        _rg_s = 0.0f;
+        _rg_seen = true;
+        if (fabsf(_t_ret - _ret_ema) >= 0.25f) return;  // the return is still rising
+        float g = dt_s / (dt_s + 3.0f * 3600.0f);
+        _tf_reg += (_t_flow_live - _tf_reg) * g;
+        _tr_reg = known ? _tr_reg + (_t_ret - _tr_reg) * g : _t_ret;
+        return;
+    }
+    // no flow measured yet (t_flow_c is an estimate), or the boiler is set differently: the new
+    // one is accepted once it has lasted long enough, also over more heating cycles. The flow is
+    // enough: with slow radiators the return hardly ever gets steady
+    if (_rg_s <= 0.0f || fabsf(_t_flow_live - _rg_flow) > ST_RG_SAME_C) {
+        _rg_s = 0.0f;
+        _rg_flow = _t_flow_live;
+    }
+    _rg_s += dt_s;
+    _rg_flow += (_t_flow_live - _rg_flow) * dt_s / _rg_s;  // mean of the candidate
+    bool seen = known || _rg_seen;
+    if (_rg_s < (seen ? ST_RG_NEW_S : ST_RG_FIRST_S)) return;
+    _rg_s = 0.0f;
+    _rg_seen = true;
+    if (seen && _tf_reg > 25.0f && _rg_flow > 25.0f) {
+        // the same radiators with different water (EN 442, as in phi()): the temperatures over the
+        // room scale together, the power with their 1.3 power. Not for the first measure: P was
+        // learned with the real water, only the estimate was wrong
+        float r = (_rg_flow - 20.0f) / (_tf_reg - 20.0f);
+        if (known) _tr_reg = 20.0f + (_tr_reg - 20.0f) * r;
+        _p *= smart_thermal_clampf(powf(r, 1.3f), 0.6f, 1.5f);
+        _p = smart_thermal_clampf(_p, 0.3f, SMART_THERMAL_POWER_MAX_C_H);
+        abort_learning();  // stretches begun with the old water
+        _pred_age_s = ST_PRED_REFRESH_S;
+    }
+    _tf_reg = _rg_flow;
+}
+
 void smart_thermal_room::water_step(uint32_t dt_s) {
     if (!probes_ok()) {
         _flow_ema = _ret_ema = NAN;
@@ -1348,16 +1416,7 @@ void smart_thermal_room::water_step(uint32_t dt_s) {
     }
     if (_cfg.learning_enable == 0U) return;
 
-    // 18.1 steady state: heating on for 20 min, flow and return steady; once learned, a
-    // flow well below the regime is a DHW pause and does not lower the reference
-    bool steady = fabsf(_t_flow_live - _flow_ema) < 0.25f && fabsf(_t_ret - _ret_ema) < 0.25f;
-    bool dhw = smart_thermal_is_valid(_tf_reg) && _t_flow_live < _tf_reg - 5.0f;
-    if (_cmd != 0U && _cmd_on_s >= static_cast<uint32_t>(1200) && steady && !dhw && !_blk_hold &&
-        _t_flow_live > _t_ret) {
-        float g = dt / (dt + 3.0f * 3600.0f);
-        _tf_reg = smart_thermal_is_valid(_tf_reg) ? _tf_reg + (_t_flow_live - _tf_reg) * g : _t_flow_live;
-        _tr_reg = smart_thermal_is_valid(_tr_reg) ? _tr_reg + (_t_ret - _tr_reg) * g : _t_ret;
-    }
+    water_regime_step(dt);
 
     // 18.3 boiler delay: from ON to the flow at half of its rise to the regime
     if (_lm_on) {

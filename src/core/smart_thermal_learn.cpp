@@ -161,6 +161,22 @@ bool smart_thermal_room::ring_rise(float* rise) const {
     return false;
 }
 
+/* Change over the last ~3 minutes, whatever its shape. */
+bool smart_thermal_room::ring_change(float* change) const {
+    if (_ring_n < 3U) return false;
+    uint8_t newest = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U) % RING);
+    for (uint8_t i = 1; i < _ring_n; i++) {
+        uint8_t idx = static_cast<uint8_t>((static_cast<unsigned>(_ring_head) + RING - 1U - i) % RING);
+        uint32_t age = _ring_m[newest] - _ring_m[idx];
+        if (age > static_cast<uint32_t>(270)) return false;
+        if (age >= static_cast<uint32_t>(150)) {
+            *change = _ring_t[newest] - _ring_t[idx];
+            return true;
+        }
+    }
+    return false;
+}
+
 /* End of an open window (design §9.5). When in doubt the heating stays off. */
 static const float ST_WIN_RISE_C = 0.15f;        /* quick end: rise in ~3 minutes ... */
 static const float ST_WIN_RECOVERY = 0.25f;      /* ... and part of the whole drop recovered */

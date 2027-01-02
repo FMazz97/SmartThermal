@@ -105,6 +105,7 @@ void smart_thermal_room::kf_init(float t) {
     _xh = (_cmd != 0U) ? 0.5f : 0.0f;
     _xq = 0.0f;
     _q_slow = 0.0f;
+    _q_avg = 0.0f;
     _c00 = 0.0025f;
     _c11 = 0.25f;
     _c22 = 1.0f;
@@ -166,6 +167,9 @@ void smart_thermal_room::kf_step(float dt_s, float u_eff, float t_meas) {
     if (_c22 > 4.0f) _c22 = 4.0f;  // keep q from wandering without information
     if (quiet) _xq *= expf(-dt_s / 1800.0f);
 
+    // mean for the predictions: one step of the probe moves q, and a prediction carries it on for
+    // hours. Not during an open window, which is not a gain of the room
+    if (!_win_on) _q_avg += (_xq - _q_avg) * (dt_s / (dt_s + 600.0f));
     // slow internal-gain reference for the anomaly detector (time constant 2 h)
     _q_slow += (_xq - _q_slow) * (dt_s / (dt_s + 7200.0f));
 }
@@ -193,7 +197,7 @@ void smart_thermal_room::simulate(uint16_t on_after_min, uint16_t horizon_min, f
         start = static_cast<float>(on_after_min) + delay;
     }
 
-    float dq = _xq - q_base(0);
+    float dq = _q_avg - q_base(0);
     float a2 = expf(-2.0f / _tau);
     float a5 = expf(-5.0f / _tau);
     float e2 = expf(-2.0f / 60.0f);

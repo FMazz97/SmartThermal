@@ -117,6 +117,8 @@ static void test_schedule() {
 /* 2. House simulation                                                        */
 /* ------------------------------------------------------------------------- */
 
+static const float SIM_FLOW_C = 60.0f;   // usual boiler flow while heating the radiators (return 50)
+
 struct house {
     float k, p, tau, t, h;
     float delay_min;        // boiler delay of the current ON period
@@ -135,6 +137,7 @@ struct house {
     /* optional flow/return probes at the manifold */
     float probe;            // stagnant water temperature at the probes (pump stopped)
     float flow, ret;        // last probe readings
+    float flow_c;           // boiler setting now
     bool  blocked;          // the boiler serves hot water: no heat to the radiators (heat_blocked)
 };
 
@@ -147,6 +150,7 @@ static void house_init(house* hs, float k, float p, float tau, float t0) {
     hs->m = t0;
     hs->delay_min = 3.0f;
     hs->probe = t0;
+    hs->flow_c = SIM_FLOW_C;
     hs->flow = t0;
     hs->ret = t0;
 }
@@ -181,8 +185,6 @@ static float internal_gain(int dow, int minute, int day) {
     return 0.0f;
 }
 
-static const float SIM_FLOW_C = 60.0f;   // boiler flow while heating the radiators
-static const float SIM_WATER_REG = 55.0f; // mean radiator water at steady state (return 50)
 
 static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
     if (cmd && !hs->cmd) {
@@ -206,7 +208,7 @@ static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
     float a = expf(-dt_min / hs->tau);
     float h1 = u + (hs->h - u) * a;
     float hav = 0.5f * (hs->h + h1);
-    float phi = powf((SIM_FLOW_C - hs->t) / 40.0f, 1.3f);
+    float phi = powf((hs->flow_c - hs->t) / 40.0f, 1.3f);
     float heat = hs->p * hav * phi;
     if (hs->two_node) {
         float dt = -hs->k_am * (hs->t - hs->m) - (hs->k + hs->window_k) * (hs->t - te) + heat + q;
@@ -220,11 +222,11 @@ static void house_step(house* hs, int cmd, float te, float q, float dt_min) {
 
     // probes at the manifold: mean radiator water from the charge (EN 442 inverted)
     float hw = (hs->h > 0.0f) ? powf(hs->h, 1.0f / 1.3f) : 0.0f;
-    float tw = hs->t + (SIM_WATER_REG - hs->t) * hw;
+    float tw = hs->t + (hs->flow_c - 5.0f - hs->t) * hw;
     if (cmd) {
         // pump running: hot flow while firing, return from the radiators
-        hs->flow = firing ? SIM_FLOW_C : tw + 0.5f;
-        float r = firing ? 2.0f * tw - SIM_FLOW_C : tw - 0.5f;
+        hs->flow = firing ? hs->flow_c : tw + 0.5f;
+        float r = firing ? 2.0f * tw - hs->flow_c : tw - 0.5f;
         hs->ret = (r > hs->t) ? r : hs->t;
         hs->probe = 0.5f * (hs->flow + hs->ret);
     } else {
@@ -288,6 +290,10 @@ struct sim_opts {
                                  // 3 latest reading with isolated NAN minutes
     bool  block_signal;          // heat_blocked given to the library (DHW priority)
     bool  no_learning;           // learning disabled (wrong model kept, diagnosis of the safety net)
+    float flow_cfg_c;            // t_flow_c given to the library, 0 = 60
+    float flow_c, flow2_c;       // boiler flow, and the one from day flow2_day (0 = 60, no change)
+    int   flow2_day;
+    bool  daily_ovr;             // every day at 08:35 comfort_c for 100 min, then back to a lower period
     float noise_c;               // noise of the room probe before the quantisation (sigma)
     int   win_day, win_min;      // win_k > 0: a window open for 15 min from this day and minute
     float win_k;                 // its extra loss (1/h)
@@ -311,6 +317,7 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
     cfg.t_flow_c = 60.0f;
     if (o != NULL && o->window_off) cfg.window_enable = 0;
     if (o != NULL && o->no_learning) cfg.learning_enable = 0;
+    if (o != NULL && o->flow_cfg_c > 0.0f) cfg.t_flow_c = o->flow_cfg_c;
     if (o != NULL) cfg.preheat_end_mode = o->preheat_end;
     if (o != NULL && o->init_house_tau_h > 0.0f) cfg.init_house_tau_h = o->init_house_tau_h;
     room.begin(&cfg);
@@ -380,6 +387,9 @@ static void run_house(const char* title, int days, bool use_ext, float ext_base,
             room.set_away_until(static_cast<uint8_t>(o->away_ret_min / 60), static_cast<uint8_t>(o->away_ret_min % 60),
                                 16.0f, o->away_ret_temp);
         }
+        if (o != NULL && o->flow_c > 0.0f) hs.flow_c = o->flow_c;
+        if (o != NULL && o->flow2_c > 0.0f && day >= o->flow2_day) hs.flow_c = o->flow2_c;
+        if (o != NULL && o->daily_ovr && mod == 8 * 60 + 35) room.set_override_for(comfort, 100);
         if (o != NULL && o->ovr_day > 0 && day == o->ovr_day && mod == 8 * 60 + 30) {
             room.set_override_for(comfort + 0.3f, 60);
         }
@@ -1766,6 +1776,136 @@ static void test_pulse_starts() {
     }
 }
 
+/* Steady state of the water (design §5.1, §24): boiler set differently, wrong initial estimate,
+ * long hot water priority */
+static void regime_minutes(smart_thermal_room& room, clk* c, int minutes, float flow, float ret) {
+    for (int i = 0; i < minutes; i++) {
+        c->mono += 60u;
+        c->mow = (c->mow + 1) % (7 * 1440);
+        SMART_THERMAL_Time tm;
+        tm.mono_s = c->mono;
+        tm.dow = static_cast<uint8_t>(c->mow / 1440);
+        tm.minute_of_day = static_cast<uint16_t>(c->mow % 1440);
+        tm.flags = SMART_THERMAL_TIME_MONO_OK | SMART_THERMAL_TIME_LOCAL_OK;
+        SMART_THERMAL_Inputs in = smart_thermal_make_inputs(tm, 20.0f, 5.0f);
+        in.heat_actual = 1;
+        in.t_flow = flow;
+        in.t_return = ret;
+        room.update(in);
+    }
+}
+
+static void test_water_regime() {
+    printf("[steady state of the water]\n");
+    smart_thermal_room room;
+    SMART_THERMAL_Config cfg;
+    smart_thermal_default_config(&cfg);
+    cfg.t_flow_c = 70.0f;
+    room.begin(&cfg);
+    room.parse_line("M Th=60 P=1.10 tau=20 L=4 Ld=1 Tev=nan hc=0.330", NULL);
+    room.parse_line("W k=80 P=60 tau=80 L=80 Tev=0 hc=0", NULL);
+    clk c = {100000u, 1440};
+    regime_minutes(room, &c, 50, 60.0f, 52.0f);
+    CHECK(fabsf(room.get_flow_regime_c() - 60.0f) < 0.1f && fabsf(room.get_return_regime_c() - 52.0f) < 0.1f,
+          "wrong estimate replaced: %.1f/%.1f", room.get_flow_regime_c(), room.get_return_regime_c());
+    regime_minutes(room, &c, 120, 45.0f, 43.5f);
+    CHECK(fabsf(room.get_flow_regime_c() - 60.0f) < 0.1f, "2 h of hot water are not a steady state: %.1f",
+          room.get_flow_regime_c());
+    float p0 = room.get_heating_power();
+    // enough for the 5 min means to settle, less than the 15 min of a new setting
+    regime_minutes(room, &c, 30, 53.0f, 46.4f);
+    float before = room.get_flow_regime_c();
+    regime_minutes(room, &c, 20, 53.0f, 46.4f);
+    float expect = powf((53.0f - 20.0f) / (60.0f - 20.0f), 1.3f);
+    printf("  60/52 -> 53/46.4: flow %.1f then %.1f, P %.2f -> %.2f (expected x%.2f)\n", before, room.get_flow_regime_c(),
+           p0, room.get_heating_power(), expect);
+    CHECK(fabsf(before - 60.0f) < 0.1f, "new setting only after 15 steady minutes: %.1f", before);
+    CHECK(fabsf(room.get_flow_regime_c() - 53.0f) < 0.1f && fabsf(room.get_return_regime_c() - 46.4f) < 0.1f,
+          "new setting learned: %.1f/%.1f", room.get_flow_regime_c(), room.get_return_regime_c());
+    CHECK(fabsf(room.get_heating_power() / p0 - expect) < 0.08f, "P scaled once: %.2f -> %.2f, expected x%.2f", p0,
+          room.get_heating_power(), expect);
+
+    struct { const char* name; float cfg_c, flow, flow2; bool dhw; float expect; } const cs[] = {
+        {"estimate 70, real 60", 70.0f, 60.0f, 0.0f, false, 60.0f},
+        {"boiler 70 -> 60 on day 12", 70.0f, 70.0f, 60.0f, false, 60.0f},
+        {"boiler 60 -> 70 on day 12", 60.0f, 60.0f, 70.0f, false, 70.0f},
+        {"hot water also mid-ON", 60.0f, 60.0f, 0.0f, true, 60.0f}};
+    for (unsigned i = 0; i < 4; i++) {
+        float flow = 0.0f, arr = 0.0f, worst = 0.0f, p = 0.0f;
+        int n = 0;
+        for (unsigned j = 0; j < 4; j++) {
+            sim_opts o = base_opts();
+            o.seed = SEED_LIST[j];
+            o.probes = true;
+            o.dhw_mid = cs[i].dhw;
+            o.flow_cfg_c = cs[i].cfg_c;
+            o.flow_c = cs[i].flow;
+            o.flow2_c = cs[i].flow2;
+            o.flow2_day = 12;
+            metrics m;
+            smart_thermal_room r;
+            run_house(NULL, 24, true, 6.0f, false, 14, &m, &r, -1, -1, &o);
+            flow += 0.25f * r.get_flow_regime_c();
+            p += 0.25f * r.get_heating_power();
+            arr += m.arr_err_signed;
+            n += m.arr_n;
+            if (m.arr_err_max > worst) worst = m.arr_err_max;
+            CHECK(fabsf(r.get_flow_regime_c() - cs[i].expect) < 1.0f, "%s: flow regime %.1f", cs[i].name,
+                  r.get_flow_regime_c());
+        }
+        arr /= static_cast<float>(n);
+        printf("  %-26s flow %.1f P %.2f, arrival from day 14 %+.2f worst %.2f\n", cs[i].name, flow, p, arr, worst);
+        CHECK(arr > -0.25f && arr < 0.35f && worst <= 1.0f, "%s: arrival %+.2f worst %.2f", cs[i].name, arr, worst);
+    }
+}
+
+/* A manual setpoint that ends at a lower period (design §6.2, §24): with a slow room and a
+ * noisy probe the long prediction must not switch the heating on and off */
+static void test_manual_cycles() {
+    printf("[manual setpoint before a lower period, slow house, noisy probe]\n");
+    for (uint8_t mode = 0; mode < 2U; mode++) {
+        sim_opts o = base_opts();
+        o.k = 1.0f / 50.0f;
+        o.p = 1.3f;
+        o.tau = 15.0f;
+        o.noise_c = 0.02f;
+        o.daily_ovr = true;
+        o.preheat_end = mode;
+        seed_stats st = run_seeds(mode ? "early" : "continuous", o, 50.0f);
+        CHECK(st.short_day <= 0.2f && st.worst_short_day <= 0.5f, "manual cycles: short %.2f/day (worst %.2f)",
+              st.short_day, st.worst_short_day);
+        CHECK(st.worst_unreached == 0, "manual setpoint never reached %d", st.worst_unreached);
+    }
+}
+
+/* Preheat right after a window (design §9.5, §24): the room is still going back up */
+static void test_window_preheat() {
+    printf("[preheat after an open window]\n");
+    smart_thermal_room room;
+    room.parse_line("L Comfort 21", NULL);
+    room.parse_line("L Low 18", NULL);
+    room.parse_line("D All 08:00=Low 13:15=Comfort 22:00=Low", NULL);
+    room.parse_line("M Th=60.0 P=1.0 tau=15.0 L=4.0 Ld=1.0 Tev=nan hc=0.330", NULL);
+    room.parse_line("W k=80 P=60 tau=80 L=80 Tev=0 hc=0", NULL);
+    clk c = {300000u, 1440 + 11 * 60};
+    for (int i = 0; i < 40; i++) clk_step(room, &c, 20.0f);
+    CHECK(room.get_output() == 0U, "no preheat yet before the window");
+    const float t[] = {19.75f, 19.5f, 19.25f, 19.0f, 19.0f, 19.0f, 19.125f, 19.25f, 19.375f, 19.4375f, 19.5f, 19.5625f, 19.625f,
+                       19.6875f, 19.75f, 19.75f, 19.8125f, 19.8125f, 19.8125f, 19.8125f, 19.8125f, 19.8125f, 19.8125f, 19.8125f};
+    char tr[32];
+    int closed = -1, on = -1;
+    for (int i = 0; i < 24; i++) {
+        uint8_t out = clk_step(room, &c, t[i]);
+        bool w = room.is_window_open();
+        if (closed < 0 && i > 3 && !w) closed = i;
+        if (closed >= 0 && on < 0 && out != 0U) on = i;
+        tr[i] = w ? 'W' : (out != 0U) ? '1' : '.';
+    }
+    tr[24] = '\0';
+    printf("  %s (W window, 1 heating)\n", tr);
+    CHECK(closed > 0 && closed < 12 && (on < 0 || on >= 17), "heating at minute %d while the room goes back up", on);
+}
+
 int main() {
     test_schedule();
     test_overrides();
@@ -1787,6 +1927,9 @@ int main() {
     test_sensor_check();
     test_window_delay();
     test_window_end();
+    test_water_regime();
+    test_manual_cycles();
+    test_window_preheat();
     printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

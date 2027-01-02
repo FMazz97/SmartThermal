@@ -170,6 +170,10 @@ same with or without it; it helps fast rooms without flow/return probes, where a
 pause would otherwise look like an anomaly and pause learning. No extra hardware is worth
 adding just for it.
 
+With probes `t_flow_c` is only a first estimate: the first steady flow measured replaces it. When
+the boiler is set to a different flow (more than 5 °C), the library recognises it after 15 steady
+minutes and rescales the learned radiator power.
+
 Without probes, set the nominal flow temperature with `SMART_THERMAL_Config::t_flow_c` if
 you know it (0 = unknown): the radiator output then depends on the room temperature
 (EN 442). With probes the library learns the water temperature at steady state by itself

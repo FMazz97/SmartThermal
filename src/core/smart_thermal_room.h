@@ -226,6 +226,7 @@ class smart_thermal_room {
     void refresh_predictions(float s_now);
     void flow_return_step(uint32_t dt_s);
     void water_step(uint32_t dt_s);
+    void water_regime_step(float dt_s);
     void blocked_step(uint32_t dt_s, int8_t flag);
     bool probes_ok() const;
     bool water_regime_known() const;
@@ -257,6 +258,7 @@ class smart_thermal_room {
     bool ring_slope(float* slope_c_h, float* t_max) const;
     bool ring_drop(float* drop, float* minutes) const;
     bool ring_rise(float* rise) const;
+    bool ring_change(float* change) const;
     void detect(float dt_s, float t);
     bool learning_allowed() const;
     void learn(float dt_s, float t);
@@ -293,6 +295,7 @@ class smart_thermal_room {
     float _xt, _xh, _xq;
     float _c00, _c01, _c02, _c11, _c12, _c22;
     float _q_slow;
+    float _q_avg;           /* 10 min mean of q, used by the predictions only (design §4.5) */
 
     /* time */
     bool     _have_mono;
@@ -351,6 +354,9 @@ class smart_thermal_room {
     float    _pulse_ret0;   /* return at the start of the pulse */
     /* probes (design §18) */
     float    _flow_ema, _ret_ema;  /* ~5 min means, steadiness test */
+    float    _rg_flow;      /* candidate for a new steady flow (boiler set differently) */
+    bool     _rg_seen;      /* _tf_reg confirmed by a measure, not only configured */
+    float    _rg_s;         /* its steady time so far, over more heating cycles */
     bool     _lm_on;        /* boiler delay measured from the flow temperature */
     float    _lm_flow0;
     /* heat source blocked (input heat_blocked): learning hold during the block and after it */

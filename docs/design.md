@@ -1,6 +1,6 @@
 # SmartThermal — Documento di progetto
 
-> Stato: **0.2.4** (§23: fine dell'impulso "scalda termosifoni"; §22, 0.2.3: fine della
+> Stato: **0.2.5** (§24: regime dell'acqua, previsioni più stabili; §23, 0.2.4: fine dell'impulso "scalda termosifoni"; §22, 0.2.3: fine della
 > finestra aperta; §21, 0.2.2: finestra rilevata prima; §20, 0.2.1: due modi per finire la pre-accensione, campo supportato da 10 h e
 > controllo della sonda della stanza; §19, 0.2.0: regolazione
 > rivista dopo la prima prova su un impianto, livelli al posto delle temperature; la 0.1.0 è
@@ -378,6 +378,12 @@ Funzioni interne:
 - `predict_peak(u=0)` → picco e istante del picco spegnendo ora;
 - `predict_T_at(t, u=0)` → temperatura a un istante futuro restando spenti.
 
+Gli apporti `q` entrano nelle previsioni come **media degli ultimi 10 minuti** (0.2.5): un solo
+passo della sonda (0,0625 °C) sposta `q` di circa 0,1 °C/h, e una previsione di un'ora e mezza lo
+trasforma in più di 0,1 °C, quanto basta ad accendere e spegnere. Osservatore e apprendimento usano
+sempre il valore istantaneo. La temperatura in ingresso non va mediata (§3): lì una media crea
+ritardo, qui toglie solo il rumore. La media si ferma durante una finestra aperta.
+
 Su ESP32 il costo è trascurabile; sul Mega in media circa 30 ms per `update`, con picchi
 di 0,5 s (1 s con orizzonte di 24 h) quando si cerca l'ora di pre-accensione (§16).
 
@@ -395,7 +401,7 @@ di 0,5 s (1 s con orizzonte di 24 h) quando si cerca l'ora di pre-accensione (§
 | `L` | a ogni ON con `h < 0,5` (senza sonde); a ogni ON con `h < 0,2` e mandata a regime nota (con sonde) | senza sonde: percorso "ombra" senza riscaldamento, primo superamento di 0,12 °C meno il tempo che un ritardo del primo ordine impiega ad accumularlo; con sonde: tempo dal comando al 50 % della salita della mandata verso `Tf_reg`, peso pieno |
 | profilo `q` | giorni feriali, affidabilità ≥ soglia, confidenza di `k` ≥ 80 % e di `τ_rad` ≥ 50 % (§4.4), termosifoni quasi freddi (`h < 0,3`), niente vacanza/assenza | media oraria, poi media mobile esponenziale (0,2 per giorno) |
 | `h_cut` (carica "termosifoni caldi") | a ogni ON con `h < 0,2`, solo con le sonde | carica stimata quando il ritorno ha fatto il 90 % della salita verso `Tr_reg` (con `Tr_reg` ignoto: quando `mandata − ritorno` scende sotto `pulse_dt_c`, §9.6) |
-| `Tf_reg`, `Tr_reg` | sonde valide, riscaldamento acceso da ≥ 20 min, mandata e ritorno stabili (scarto < 0,25 °C dalla media degli ultimi ~5 min); una volta appreso, mandata più bassa di 5 °C = pausa per l'acqua sanitaria, scartata | media mobile lenta (≈ 3 h di dati a regime); parte da `t_flow_c` se impostato |
+| `Tf_reg`, `Tr_reg` | sonde valide, riscaldamento acceso da ≥ 20 min, mandata e ritorno stabili (scarto < 0,25 °C dalla media degli ultimi ~5 min) **e circuito che riceve calore**: `mandata − ritorno` ≥ 3 °C e ≥ metà di quella a regime (0.2.5, §24.1) | media mobile lenta (≈ 3 h di dati a regime) entro 5 °C dal valore noto; oltre, nuovo regime dopo 15 min di mandata stabile, con `P` riscalata. La prima misura sostituisce `t_flow_c` |
 
 `q_prior` è il valore del profilo per l'ora corrente nei giorni feriali di casa abitata;
 vale 0 nei festivi e **sempre 0 con la casa vuota** (vacanza o giornata fuori).
@@ -661,7 +667,8 @@ il primo giorno 6 accensioni su 12 sono durate 1–2 minuti.
    contro i pendolamenti, senza tempi minimi": non bastava, perché le due soglie leggevano
    grandezze diverse.
 7. **Veti sulla regolazione** (non sulla pre-accensione):
-   - **spegnimento anticipato a fine fascia**: se c'è un cambio verso il basso entro 4 h,
+   - **spegnimento anticipato a fine fascia**: se c'è un cambio verso il basso entro `L + 3·τ_rad`
+     (al massimo 4 h; fino alla 0.2.4 sempre 4 h, §24.3),
      **e con il setpoint attuale la stanza ha già raggiunto `S_now − 0,1`**, la regolazione
      resta spenta finché `predict_T_at(t_cambio, u=0) ≥ S_now − margine_fine`; da spento
      riparte solo sotto `S_now − margine_fine − 0,1`. "Raggiunto" si azzera a ogni cambio
@@ -977,6 +984,8 @@ direttamente, quindi la si stima.
   di nuovo di almeno 0,12 °C oltre il suo raffreddamento normale, era solo una pausa (vento
   calato, calore residuo): la finestra si **riapre subito**. È lo stesso episodio: il timeout
   continua da dov'era e la fine per risalita netta non vale più, resta quella per recupero.
+- **Pre-accensione** (0.2.5): durante la prova non parte finché la stanza sta risalendo da sola
+  (variazione positiva negli ultimi 3 minuti): quanto manca davvero non si sa ancora.
 - **Dopo la fine**: un episodio nuovo è possibile solo dopo 10 minuti. Apprendimento
   bloccato per 60–120 minuti in base alla gravità (§5.4).
 - Disattivabile da configurazione.
@@ -1278,11 +1287,12 @@ Il terzo giro non aggiunge altri campi di configurazione: soglie e costanti (lim
   override di un'ora nella casa lenta; modello sbagliato e bloccato (rete di sicurezza);
   livelli al posto delle temperature (legame vivo, nome sconosciuto, `OFF`, programma
   sostituito). Dalla 0.2.1 (§20): ritardo e falsi allarmi della finestra aperta, anche con sonda rumorosa (0.2.2, §21), e sua
-  fine, anche con vento a raffiche (0.2.3, §22); impulso con otto avvii diversi (0.2.4, §23); pause
+  fine, anche con vento a raffiche (0.2.3, §22); impulso con otto avvii diversi (0.2.4, §23); regime dell'acqua, manuale prima di una fascia più bassa e
+  pre-accensione dopo una finestra (0.2.5, §24); pause
   della caldaia a inizio fascia (spenta nei 30 min
   prima del cambio, riaccesa entro 30 min dopo) e ore di caldaia nei due modi di fine della
   pre-accensione; controllo della sonda della stanza (§11.1). Stanze sotto 10 h solo
-  riportate. 359 verifiche, circa un minuto.
+  riportate. 390 verifiche, circa un minuto.
 - **CI** (`.github/workflows/native-tests.yml`, `ubuntu-latest`): core con g++
   `-Wall -Wextra -Wconversion -Wsign-conversion -Werror` (anche con
   `SMART_THERMAL_NO_TEXT`), test con `-Wall -Wextra -Werror` ed eseguiti, copie di
@@ -1386,6 +1396,12 @@ Build: Mega 2560, ESP8266 e ESP32 (Arduino), ESP32 ESP-IDF 5.1.1, MSVC `/W4`, av
 9. Finestra aperta (§9.5): dopo il timeout di 30 minuti la caldaia riparte anche se la finestra
    è ancora aperta, per scelta (una finestra falsa non deve lasciare la casa fredda). Da
    rivalutare se in campo capita spesso.
+10. Stanza a due inerzie mentre si scalda (§24.5): prima l'aria, poi i muri. Servono alcune
+    settimane di dati prima di scegliere una strada; la più semplice da provare è imparare `P`
+    solo dalle accensioni lunghe.
+11. Con termosifoni lenti e accensioni brevi il ritorno non diventa mai stabile e `Tr_reg` può
+    restare ignoto per settimane. La 0.2.5 non ne ha più bisogno per riconoscere una caldaia
+    regolata diversamente, ma la carica misurata (§18.4) resta spenta.
 
 ## 17. Variazioni rispetto al progetto approvato
 
@@ -1436,9 +1452,9 @@ Due valori di riferimento, `Tf_reg` e `Tr_reg`, imparati quando il circuito è a
   ritorno ancora in salita);
 - aggiornamento: media mobile lenta (costante di circa 3 h di dati a regime), così una
   singola accensione disturbata dall'acqua sanitaria pesa poco;
-- una volta appreso, i campioni con mandata più bassa di 5 °C rispetto a `Tf_reg` sono
-  scartati: l'acqua sanitaria può intervenire anche a metà di un'accensione lunga e non
-  deve abbassare il riferimento;
+- una volta appreso, i campioni con mandata più bassa di 5 °C rispetto a `Tf_reg` erano
+  scartati come acqua sanitaria. **Sostituito nella 0.2.5** (§24.1): una caldaia abbassata di
+  oltre 5 °C restava scambiata per acqua sanitaria per sempre;
 - valori iniziali: `Tf_reg = t_flow_c` se impostato, altrimenti ignoto; `Tr_reg` ignoto.
   Finché sono ignoti valgono le regole di v0.1;
 - fanno parte dell'export del modello (§18.7).
@@ -2385,4 +2401,114 @@ partenza molto in ritardo la durata è giusta ma `h_cut` si tara alto (0,49): la
 cresce già dal ritardo appreso, prima del calore vero. Con `Tr_reg` appreso vale la regola del 90 %
 della salita, che non ha il difetto dei tubi tiepidi. Un `h_cut` tarato male si azzera importando
 `M hc=0.330` e `W hc=0` (§12.1).
+
+---
+
+## 24. Regime dell'acqua e previsioni più stabili (0.2.5)
+
+Quattro difetti emersi con le sonde di mandata e ritorno e con setpoint manuali.
+
+### 24.1 Quali letture contano per il regime
+
+`Tf_reg` e `Tr_reg` si imparano nei momenti stabili. Durante la priorità all'acqua sanitaria anche
+l'acqua del circuito può sembrare stabile, ma è tiepida e va scartata. Fino alla 0.2.4 si guardava
+solo **quanto è calda la mandata**: oltre 5 °C sotto il valore noto era acqua sanitaria. Se la
+caldaia veniva abbassata, o `t_flow_c` era troppo alto, ogni lettura vera finiva scartata e il
+valore non si muoveva **mai più**.
+
+Ora si guarda se **il circuito riceve calore**:
+
+| Situazione (regime noto 70 / 62) | Mandata / ritorno | 0.2.4 | 0.2.5 |
+| :--- | :--- | :--- | :--- |
+| caldaia normale | 70 / 62 | usata | usata |
+| caldaia abbassata | 64 / 58 | **scartata** | usata: 6 °C di differenza |
+| acqua sanitaria | 45 / 43 | scartata | scartata: 2 °C di differenza |
+
+- Differenza minima: 3 °C, e almeno metà di quella a regime se è nota. Un impianto che lavora
+  sempre con meno di 3 °C non impara il regime.
+- Mandata entro 5 °C da quella nota: media lenta, come prima.
+- Oltre, in su o in giù: **nuovo regime** dopo 15 minuti di mandata stabile in tutto, anche su più
+  accensioni. Basta la mandata: con termosifoni lenti il ritorno non si stabilizza quasi mai. Il
+  ritorno nuovo si ricava in proporzione, `20 + (Tr − 20)·r` con `r = (Tf_nuova − 20)/(Tf − 20)`, e
+  poi si affina con le misure.
+- **`t_flow_c` è una stima**: la prima mandata misurata la sostituisce dopo 3 minuti stabili, sia più
+  alta sia più bassa. Conviene mettere il valore più vicino al vero. Con un modello già salvato
+  conta il suo `Tf`, non `t_flow_c`.
+
+Questa regola **non** decide quando finisce un'interruzione per l'acqua sanitaria. Quella è la regola
+di `heat_blocked` (§3): il blocco finisce quando la mandata torna entro 5 °C da `Tf_reg`. Non è
+cambiata, ma con un regime giusto funziona: con `Tf_reg` bloccato troppo in alto aspettava sempre i
+30 minuti massimi.
+
+### 24.2 `P` riscalata
+
+`P` è quanto i termosifoni scaldano la stanza, in °C/h, con l'acqua a regime. Se la caldaia viene
+regolata diversamente gli stessi termosifoni rendono diversamente (EN 442, come in `φ`):
+
+```text
+P_nuova = P · r^1,3        r = (Tf_nuova − 20) / (Tf_vecchia − 20), fattore fra 0,6 e 1,5
+```
+
+Esempio, mandata da 70 a 64 °C: `r` = 0,88, `P` da 1,10 a 0,93 °C/h.
+
+- Si fa una volta per ogni nuovo regime, in entrambe le direzioni; poi `P` continua a essere
+  appresa come sempre.
+- **Non** si fa quando la prima misura sostituisce `t_flow_c`: `P` era già stata imparata con l'acqua
+  vera, era sbagliata solo la stima.
+- Senza, `P` si corregge da sola solo in settimane, perché il suo peso è ormai alto, e nel frattempo
+  la pre-accensione parte tardi.
+
+Test nativi, casa di riferimento con le sonde, 4 semi, arrivo medio dal giorno 14 rispetto a
+`S − margine`:
+
+| Caso | 0.2.4 | 0.2.5 |
+| :--- | :--- | :--- |
+| caldaia da 70 a 60 °C il giorno 12 | −0,67 °C, peggiore 1,18 | **−0,04 °C**, peggiore 0,42 |
+| caldaia da 60 a 70 °C il giorno 12 | `Tf_reg` ferma a 60 | 70, arrivo −0,08 °C |
+| `t_flow_c` 70, caldaia a 60 | `Tf_reg` ferma a 70 | 60, arrivo −0,04 °C |
+
+### 24.3 Spegnimento di fine fascia al massimo `L + 3·τ_rad` prima
+
+Il veto di fine fascia (§6.2, punto 7) guardava fino a 4 ore avanti. Il calore dei termosifoni aiuta
+per circa `3·τ_rad`: fermarsi prima non recupera nulla, lascia solo la stanza più fredda, e una
+previsione così lunga segue il rumore della sonda. Insieme alla media di `q` (§4.5):
+
+| Casa simulata con acqua sanitaria e un manuale ogni tanto | Brevi al giorno, 0.2.4 → 0.2.5 | Scarto medio dal setpoint |
+| :--- | :--- | :--- |
+| due inerzie, fine pre-accensione anticipata | 1,04 → 0,16 | −0,18 → −0,13 °C |
+| due inerzie, continua | 0,89 → 0,09 | −0,17 → −0,11 °C |
+| una inerzia, anticipata | 1,06 → 0,36 | −0,12 → −0,08 °C |
+| una inerzia, continua | 0,56 → 0,05 | −0,08 → −0,06 °C |
+
+"Brevi": accensioni fino a 6 minuti o pause sotto i 10; 4 sequenze di 35 giorni utili. Consumo: +0–1 %.
+**Prezzo**: nella casa a due inerzie gli arrivi oltre 0,7 °C sotto il setpoint passano da circa 15 a
+18–23 %, con l'arrivo medio invariato (−0,01 °C). Dipende dalle due inerzie (§24.5).
+
+Con la fine anticipata della pre-accensione la media di `q` serve; con quella continua basterebbe
+il limite. La scelta fra i due modi è anche di comfort: in quella casa, con l'anticipata, i
+termosifoni sono più freddi all'inizio della fascia (43 contro 47 °C) ma più caldi dopo un'ora (51
+contro 49 °C).
+
+### 24.4 Valutato e lasciato fuori
+
+- **Carica dall'acqua senza `Tr_reg`.** La carica dei termosifoni si stima in due modi: con il
+  **calcolo** (accesa da 20 minuti, quindi quasi carichi), che durante l'acqua sanitaria sbaglia, e
+  con la **misura** (acqua a 28 °C, quindi freddi), che lo corregge (§18.4). Per tradurre i gradi in
+  carica serve il regime, quindi finché `Tr_reg` è ignoto la misura è spenta e un'acqua sanitaria
+  lunga può far credere deboli i termosifoni e abbassare `P`. Usare un ritorno ipotizzato aiuta, ma
+  in una prova su sei ha spinto `P` oltre 1,4 con un valore vero vicino a 0,8.
+- **Primo passo più piccolo.** Con peso sotto 2 una sola misura può spostare un parametro fino al
+  50 %. Ridurlo al 25 % non ha dato un beneficio chiaro e rallenterebbe chi parte da valori iniziali
+  lontani dal vero. Se un valore è scritto a mano basta dichiararne la fiducia: `W P=5` invece di
+  `W P=0`. Nelle prove l'acqua sanitaria lunga portava `P` da 1,10 fino a 0,81 con peso 0, e non
+  sotto 1,04 con peso 5.
+- **Escludere l'acqua sanitaria dall'apprendimento**: peggiora gli arrivi, come già visto in §3.
+
+### 24.5 Due inerzie
+
+Mentre si scalda, una stanza può rispondere in due tempi: prima l'aria, poi i muri. Con una sola `P`
+le accensioni brevi insegnano un valore alto e quelle lunghe uno basso, quindi un preriscaldamento
+lungo dopo giorni di accensioni brevi parte tardi. Un prototipo con uno stato in più non ha
+migliorato gli arrivi e ha peggiorato la casa a una sola inerzia: resta fuori, in attesa di dati
+(§16, punto 10).
 
